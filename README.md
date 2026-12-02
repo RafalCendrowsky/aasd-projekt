@@ -1,0 +1,294 @@
+# SkillPath backend
+
+Initial backend implementation of SkillPath, a multi-agent service that helps
+professionals review their competences, choose a development direction, identify gaps
+and generate a personalised learning plan.
+
+This repository originally contained two design documents: `raport.md` (the SkillPath
+design report) and `initial.md` (an early code sketch). The implementation follows the
+agents and actions described in `raport.md`; the sketch informed only the idea of a
+free-LLM fallback chain and bounded concurrency. All implementation code, prompts,
+API messages and documentation are in English.
+
+## What the service does
+
+- Stores a persistent, versioned user profile with work experience, declared and
+  transferable skills, interests, preferences and previous reports.
+- Runs three specialist analyses:
+  - interests and possible development directions;
+  - competences, transferable skills and gaps;
+  - a personalised recommendation or learning roadmap.
+- Coordinates the flow through a session state machine, asks for missing information
+  and never fabricates user data.
+- Persists reports with an audit trail and validates that recommendations refer to the
+  current profile version.
+- Runs fully offline with a deterministic fake LLM, or against a configurable
+  OpenAI-compatible fallback chain (for example Groq and OpenRouter).
+
+## Agents
+
+| Agent | Responsibility | Main operation |
+|---|---|---|
+| `OrchestratorAgent` | Dialogue, intake, workflow state, profile management, result integration | Session turns, direction selection, support format |
+| `InterestAgent` | Interests, motivations, preferences and candidate directions | `assess(InterestContext)` |
+| `CompetencyAgent` | Declared skills, transferable skills and gaps | `assess(CompetencyContext)` |
+| `RecommendationAgent` | Roadmaps, plans and recommendations | `generate(RecommendationContext)` |
+
+The orchestrator is the only component that writes the profile. Specialist agents read
+a profile snapshot and return reports. Every report carries the profile version and
+conversation id that produced it.
+
+## Workflow
+
+```text
+INTAKE
+  -> determine whether the user knows the target direction
+  -> discovery: InterestAgent + CompetencyAgent concurrently
+  -> known target: CompetencyAgent only
+ASSESSING
+  -> missing data: AWAITING_CLARIFICATION
+  -> complete: AWAITING_DIRECTION
+AWAITING_DIRECTION
+  -> user confirms or changes direction
+AWAITING_FORMAT
+  -> user selects ROADMAP, STUDY_PLAN, MATERIAL_LIST or COURSE_RECOMMENDATION
+PLANNING
+  -> CompetencyAgent gap analysis for the confirmed direction
+  -> RecommendationAgent
+COMPLETED
+```
+
+Domain statuses:
+
+| Status | Meaning |
+|---|---|
+| `COMPLETED` | The step produced a usable result |
+| `INCOMPLETE` | More user data is required; the service asks targeted questions |
+| `FAILED` | A technical or validation failure occurred; the user can retry |
+
+Profile writes use optimistic concurrency. A write must include the expected
+`profileVersion`; a stale version returns `409 Conflict`. A recommendation is only
+accepted when its `profileVersion` equals the current profile version. If the profile
+changes outside a session, the next session interaction resets the analyses and
+rebuilds results.
+
+## Project layout
+
+```text
+src/skillpath/
+  main.py                     FastAPI app factory and lifespan wiring
+  config.py                   Environment settings
+  domain/                     Enums, contracts, errors, commands
+  ports/                      LLM and repository interfaces
+  agents/                     Orchestrator and specialist agents
+  adapters/llm/               Fake and OpenAI-compatible fallback LLM adapters
+  adapters/persistence/       SQLite profile, session and audit storage
+  api/                        HTTP routes and request schemas
+  prompts/                    English system prompts
+tests/                        Agent, LLM, orchestrator and API tests
+```
+
+## Setup
+
+Python 3.11 or newer is required. The code is tested with Python 3.14.
+
+```bash
+python -m venv .venv
+```
+
+Windows:
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -e ".[dev]"
+```
+
+Linux/macOS:
+
+```bash
+.venv/bin/python -m pip install -e ".[dev]"
+```
+
+## Configuration
+
+Copy `.env.example` to `.env` and adjust as needed.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `SKILLPATH_DATABASE_PATH` | `skillpath.db` | SQLite database file |
+| `SKILLPATH_LLM_PROVIDER` | `fake` | `fake` or `openai-compatible` |
+| `SKILLPATH_LLM_CHAIN` | Groq then OpenRouter entries | Ordered `provider:model` fallbacks |
+| `SKILLPATH_LLM_MAX_CONCURRENCY` | `2` | Maximum simultaneous LLM calls |
+| `SKILLPATH_LLM_TIMEOUT_SECONDS` | `60` | Per-provider request timeout |
+| `SKILLPATH_LLM_BACKOFF_SECONDS` | `0.5` | Delay before trying the next provider |
+| `GROQ_API_KEY` | empty | Groq API key |
+| `OPENROUTER_API_KEY` | empty | OpenRouter API key |
+| `GROQ_BASE_URL` | `https://api.groq.com/openai/v1` | Groq-compatible endpoint |
+| `OPENROUTER_BASE_URL` | `https://openrouter.ai/api/v1` | OpenRouter endpoint |
+
+Supported chain providers are `groq` and `openrouter`. Entries without an API key are
+skipped. If every entry is skipped, application startup fails with a clear error.
+Use `SKILLPATH_LLM_PROVIDER=fake` for offline development and tests.
+
+## Run
+
+```bash
+uvicorn skillpath.main:app --reload
+```
+
+or:
+
+```bash
+python -m skillpath
+```
+
+or:
+
+```bash
+python -m skillpath.main
+```
+
+Interactive API documentation is available at `http://127.0.0.1:8000/docs`.
+
+## HTTP API
+
+| Method | Path | Purpose |
+|---|---|---|
+| `GET` | `/health` | Health and active LLM provider |
+| `POST` | `/users` | Create a profile |
+| `GET` | `/users/{userId}/profile` | Read a profile |
+| `PUT` | `/users/{userId}/profile` | Update a profile with `expectedVersion` |
+| `POST` | `/users/{userId}/sessions` | Create a workflow session |
+| `GET` | `/sessions/{sessionId}` | Read session state and artifacts |
+| `GET` | `/sessions/{sessionId}/reports` | Read the agent audit trail |
+| `POST` | `/sessions/{sessionId}/messages` | Send a conversational turn |
+| `POST` | `/sessions/{sessionId}/direction` | Confirm or change the direction |
+| `POST` | `/sessions/{sessionId}/support-format` | Set the preferred support format |
+| `POST` | `/analyses/interests` | Call `InterestAgent` directly |
+| `POST` | `/analyses/competencies` | Call `CompetencyAgent` directly |
+| `POST` | `/recommendations` | Call `RecommendationAgent` directly |
+
+Direct analysis endpoints are stateless: they validate the supplied context and return
+a report without writing to the profile. They are useful for testing and future
+integrations.
+
+Session turn responses include `conversationId`, the current `stage`, a turn `status`,
+the assistant `reply`, pending questions, reports and (when available) the
+recommendation. Error mapping:
+
+| Status | Meaning |
+|---|---|
+| `404` | Unknown user or session |
+| `409` | Profile version conflict or duplicate user |
+| `422` | Invalid request body |
+| `502` | LLM transport failure outside a handled agent report |
+
+### Example flow
+
+Create a profile:
+
+```bash
+curl -X POST http://127.0.0.1:8000/users \
+  -H "Content-Type: application/json" \
+  -d '{
+    "userId": "user-1",
+    "workExperience": {
+      "industry": "IT",
+      "roles": ["Java Developer"],
+      "description": "Builds Spring Boot services."
+    },
+    "declaredSkills": [
+      {"name": "Java", "level": "advanced"},
+      {"name": "Spring Boot", "level": "advanced"},
+      {"name": "SQL", "level": "intermediate"}
+    ],
+    "interests": ["concurrent systems", "artificial intelligence"],
+    "motivations": ["deeper technical work"],
+    "targetCompetencies": ["Kotlin coroutines", "structured concurrency"]
+  }'
+```
+
+Create a session:
+
+```bash
+curl -X POST http://127.0.0.1:8000/users/user-1/sessions
+```
+
+Start a discovery flow:
+
+```bash
+curl -X POST http://127.0.0.1:8000/sessions/SESSION_ID/messages \
+  -H "Content-Type: application/json" \
+  -d '{"message": "I am not sure which direction fits me.", "goalKnown": false}'
+```
+
+The response includes `candidateDirections`, reports, `stage` and `pendingQuestions`.
+Select a direction:
+
+```bash
+curl -X POST http://127.0.0.1:8000/sessions/SESSION_ID/direction \
+  -H "Content-Type: application/json" \
+  -d '{"direction": "Backend engineering"}'
+```
+
+Choose a support format:
+
+```bash
+curl -X POST http://127.0.0.1:8000/sessions/SESSION_ID/support-format \
+  -H "Content-Type: application/json" \
+  -d '{"supportFormat": "ROADMAP"}'
+```
+
+The final response has `stage: "COMPLETED"` and a `recommendation` containing the
+ordered roadmap, rationale and unverified optional sources.
+
+A user who already knows the target can complete the flow in one turn:
+
+```bash
+curl -X POST http://127.0.0.1:8000/sessions/SESSION_ID/messages \
+  -H "Content-Type: application/json" \
+  -d '{
+    "message": "I already know my target.",
+    "goalKnown": true,
+    "targetDirection": "Backend engineering",
+    "supportFormat": "STUDY_PLAN"
+  }'
+```
+
+## LLM routing
+
+`SKILLPATH_LLM_PROVIDER=openai-compatible` uses the ordered `SKILLPATH_LLM_CHAIN`.
+Each entry is tried in order. Timeouts, HTTP errors, malformed responses and empty
+completions move the request to the next provider. A global async semaphore limits
+simultaneous provider calls to `SKILLPATH_LLM_MAX_CONCURRENCY`. When all providers
+fail, the affected agent returns `status: "FAILED"` with a reason instead of inventing
+content.
+
+Every agent asks for a JSON object, strips optional Markdown fences, validates it with
+Pydantic and makes one repair attempt before reporting a failure.
+
+## Tests
+
+```bash
+python -m pytest
+ruff check src tests
+ruff format --check src tests
+```
+
+The suite covers:
+
+- agent success, invalid JSON repair and failure paths;
+- fallback ordering, malformed responses and semaphore concurrency;
+- discovery concurrency, known-target flow, clarification and profile updates;
+- optimistic concurrency and recommendation freshness;
+- HTTP endpoints, direct worker calls and persistence across restarts.
+
+## Current limitations
+
+- Authentication and authorisation are not implemented.
+- External course and material verification is not implemented. Sources returned by
+  the recommendation agent are marked `verified: false`.
+- Free-text intake uses one LLM extraction step and should be extended for richer
+  profile correction flows.
+- The fake provider is deterministic and intended for development, tests and demos.
+- `raport.md` and `initial.md` are the original Polish source documents and were left
+  unchanged; this implementation, its prompts, responses and documentation are English.
