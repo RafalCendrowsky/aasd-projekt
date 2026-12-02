@@ -34,3 +34,13 @@ class SupportFormat(str, Enum):
     STUDY_PLAN = "STUDY_PLAN"
     MATERIAL_LIST = "MATERIAL_LIST"
     COURSE_RECOMMENDATION = "COURSE_RECOMMENDATION"
+
+
+class ProfileWriteMode(str, Enum):
+    USER_DATA = "USER_DATA"
+    DERIVED = "DERIVED"
+
+
+class ProfileWriteOutcome(str, Enum):
+    COMMITTED = "COMMITTED"
+    REJECTED = "REJECTED"

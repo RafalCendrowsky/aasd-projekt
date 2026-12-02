@@ -9,6 +9,7 @@ from skillpath.adapters.persistence.sqlite import SqliteStore
 from skillpath.agents.competency import CompetencyAgent
 from skillpath.agents.interest import InterestAgent
 from skillpath.agents.orchestrator import OrchestratorAgent
+from skillpath.agents.profile_manager import ProfileManager
 from skillpath.agents.recommendation import RecommendationAgent
 from skillpath.api.routes import router
 from skillpath.config import Settings
@@ -27,11 +28,12 @@ async def lifespan(app: FastAPI):
     settings: Settings = app.state.settings
     store = SqliteStore(settings.database_path)
     llm = build_llm(settings)
+    profile_manager = ProfileManager(store)
     interest_agent = InterestAgent(llm)
     competency_agent = CompetencyAgent(llm)
     recommendation_agent = RecommendationAgent(llm)
     orchestrator = OrchestratorAgent(
-        profiles=store,
+        profile_manager=profile_manager,
         sessions=store,
         reports=store,
         interest_agent=interest_agent,
@@ -41,6 +43,7 @@ async def lifespan(app: FastAPI):
     )
     app.state.store = store
     app.state.llm = llm
+    app.state.profile_manager = profile_manager
     app.state.interest_agent = interest_agent
     app.state.competency_agent = competency_agent
     app.state.recommendation_agent = recommendation_agent

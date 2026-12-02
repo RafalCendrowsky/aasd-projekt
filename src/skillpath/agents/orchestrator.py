@@ -5,7 +5,14 @@ from typing import Any
 
 from skillpath.domain.base import utc_now
 from skillpath.domain.commands import MessageCommand
-from skillpath.domain.enums import DirectionStatus, Status, SupportFormat, WorkflowStage
+from skillpath.domain.enums import (
+    DirectionStatus,
+    ProfileWriteMode,
+    ProfileWriteOutcome,
+    Status,
+    SupportFormat,
+    WorkflowStage,
+)
 from skillpath.domain.errors import (
     LLMError,
     NotFoundError,
@@ -17,23 +24,24 @@ from skillpath.domain.models import (
     CompetencyContext,
     IntakeExtraction,
     InterestContext,
-    ProfileReports,
     ProfileUpdateFields,
     RecommendationContext,
-    SelectedDirection,
     SessionState,
-    Skill,
-    SkillAssessment,
     Turn,
     TurnResult,
     UserProfile,
 )
-from skillpath.ports.llm import LLMPort
-from skillpath.ports.repository import (
-    ProfileRepository,
-    ReportRepository,
-    SessionRepository,
+from skillpath.domain.profile_messages import (
+    CreateProfileRequest,
+    LoadProfileRequest,
+    ProfileChanges,
+    ProfileDerivedState,
+    ProfileWriteRequest,
+    ProfileWriteResult,
 )
+from skillpath.ports.llm import LLMPort
+from skillpath.ports.profile_manager import ProfileManagerPort
+from skillpath.ports.repository import ReportRepository, SessionRepository
 
 from .competency import CompetencyAgent
 from .generation import generate_model
@@ -84,7 +92,7 @@ FORMAT_QUESTION = (
 class OrchestratorAgent:
     def __init__(
         self,
-        profiles: ProfileRepository,
+        profile_manager: ProfileManagerPort,
         sessions: SessionRepository,
         reports: ReportRepository,
         interest_agent: InterestAgent,
@@ -92,7 +100,7 @@ class OrchestratorAgent:
         recommendation_agent: RecommendationAgent,
         llm: LLMPort,
     ) -> None:
-        self.profiles = profiles
+        self.profile_manager = profile_manager
         self.sessions = sessions
         self.reports = reports
         self.interest_agent = interest_agent
@@ -102,49 +110,43 @@ class OrchestratorAgent:
         self.intake_system_prompt = load_prompt("intake.txt")
 
     # Public operations --------------------------------------------------------
-    def create_user(
+    async def create_user(
         self,
         *,
         user_id: str | None = None,
         initial: ProfileUpdateFields | None = None,
     ) -> UserProfile:
-        resolved_id = user_id or f"user-{uuid.uuid4().hex[:12]}"
-        now = utc_now()
-        profile = UserProfile(
-            user_id=resolved_id,
-            created_at=now,
-            updated_at=now,
+        snapshot = await self.profile_manager.create_profile(
+            CreateProfileRequest(user_id=user_id, initial=initial)
         )
-        if initial is not None:
-            self._merge_profile_updates(profile, initial)
-        return self.profiles.create_profile(profile)
+        return snapshot.profile
 
-    def get_profile(self, user_id: str) -> UserProfile:
-        profile = self.profiles.get_profile(user_id)
-        if profile is None:
-            raise NotFoundError(f"Profile {user_id} not found")
-        return profile
+    async def get_profile(self, user_id: str) -> UserProfile:
+        snapshot = await self.profile_manager.load_profile(
+            LoadProfileRequest(user_id=user_id)
+        )
+        return snapshot.profile
 
-    def update_profile(
+    async def update_profile(
         self,
         user_id: str,
         updates: ProfileUpdateFields,
         expected_version: int,
     ) -> UserProfile:
-        profile = self.get_profile(user_id)
-        if profile.profile_version != expected_version:
-            raise VersionConflictError(
-                user_id, expected_version, profile.profile_version
+        result = await self.profile_manager.write_profile(
+            ProfileWriteRequest(
+                user_id=user_id,
+                expected_version=expected_version,
+                mode=ProfileWriteMode.USER_DATA,
+                changes=ProfileChanges(updates=updates),
             )
-        changed = self._merge_profile_updates(profile, updates)
-        if not changed:
-            return profile
-        profile.reports = ProfileReports()
-        profile.potential_gaps = []
-        return self.profiles.save_profile(profile, expected_version, bump=True)
+        )
+        if result.status == ProfileWriteOutcome.REJECTED:
+            self._raise_write_error(result, expected_version)
+        return result.profile or await self.get_profile(user_id)
 
-    def create_session(self, user_id: str) -> SessionState:
-        profile = self.get_profile(user_id)
+    async def create_session(self, user_id: str) -> SessionState:
+        profile = await self.get_profile(user_id)
         now = utc_now()
         session = SessionState(
             session_id=f"session-{uuid.uuid4().hex[:12]}",
@@ -172,7 +174,7 @@ class OrchestratorAgent:
     async def handle_message(
         self, session_id: str, command: MessageCommand
     ) -> TurnResult:
-        session, profile = self._load(session_id)
+        session, profile = await self._load(session_id)
         conversation_id = self._conversation_id()
         if session.stage == WorkflowStage.FAILED:
             session.stage = WorkflowStage.INTAKE
@@ -180,42 +182,38 @@ class OrchestratorAgent:
         if command.message.strip():
             self._append_turn(session, "user", command.message.strip())
 
-        profile_changed = False
+        changes = ProfileChanges()
         if command.goal_known is not None:
             session.goal_known = command.goal_known
             if command.goal_known is False:
                 session.target_direction = None
                 session.selected_direction = None
-                if profile.selected_direction is not None:
-                    profile.selected_direction = None
-                    profile_changed = True
+                changes.clear_selected_direction = True
         if command.target_direction:
-            session.target_direction = command.target_direction.strip()
+            direction = command.target_direction.strip()
+            session.target_direction = direction
+            session.selected_direction = direction
             session.goal_known = True
-            profile_changed |= self._set_selected_direction(
-                profile, session, command.target_direction
-            )
-
+            changes.selected_direction = direction
         if command.profile_updates and not command.profile_updates.is_empty():
-            profile_changed |= self._merge_profile_updates(
-                profile, command.profile_updates
-            )
+            changes.updates = command.profile_updates
         if command.selected_direction:
-            profile_changed |= self._set_selected_direction(
-                profile, session, command.selected_direction
-            )
+            direction = command.selected_direction.strip()
+            session.target_direction = direction
+            session.selected_direction = direction
+            session.goal_known = True
+            changes.selected_direction = direction
         if command.support_format is not None:
-            profile_changed |= self._set_support_format(
-                profile, session, command.support_format
-            )
+            session.support_format = command.support_format
+            changes.support_format = command.support_format
 
         if self._should_extract(session, command):
             extraction = await self._extract_intake(session, command.message)
             if extraction and extraction.confidence >= INTAKE_CONFIDENCE_THRESHOLD:
-                profile_changed |= self._apply_extraction(profile, session, extraction)
+                self._apply_extraction_changes(changes, session, extraction)
 
-        if profile_changed:
-            profile = self._commit_user_profile(profile, session)
+        if not changes.is_empty():
+            profile = await self._write_user_data(session, profile, changes)
 
         await self._advance(session, profile, conversation_id)
         reply = self._build_reply(session)
@@ -229,7 +227,7 @@ class OrchestratorAgent:
         direction: str,
         expected_profile_version: int | None = None,
     ) -> TurnResult:
-        session, profile = self._load(session_id)
+        session, profile = await self._load(session_id)
         if (
             expected_profile_version is not None
             and expected_profile_version != profile.profile_version
@@ -255,11 +253,14 @@ class OrchestratorAgent:
                 ),
                 None,
             )
-        changed = self._set_selected_direction(
-            profile, session, direction, rationale=rationale
+        session.goal_known = True
+        session.target_direction = direction
+        session.selected_direction = direction
+        changes = ProfileChanges(
+            selected_direction=direction,
+            selected_direction_rationale=rationale,
         )
-        if changed:
-            profile = self._commit_user_profile(profile, session)
+        profile = await self._write_user_data(session, profile, changes)
 
         await self._advance(session, profile, conversation_id)
         reply = self._build_reply(session)
@@ -273,7 +274,7 @@ class OrchestratorAgent:
         support_format: SupportFormat,
         expected_profile_version: int | None = None,
     ) -> TurnResult:
-        session, profile = self._load(session_id)
+        session, profile = await self._load(session_id)
         if (
             expected_profile_version is not None
             and expected_profile_version != profile.profile_version
@@ -287,9 +288,12 @@ class OrchestratorAgent:
         self._append_turn(
             session, "user", f"Preferred support format: {support_format.value}"
         )
-        changed = self._set_support_format(profile, session, support_format)
-        if changed:
-            profile = self._commit_user_profile(profile, session)
+        session.support_format = support_format
+        profile = await self._write_user_data(
+            session,
+            profile,
+            ProfileChanges(support_format=support_format),
+        )
 
         await self._advance(session, profile, conversation_id)
         reply = self._build_reply(session)
@@ -298,14 +302,15 @@ class OrchestratorAgent:
         return self._turn_result(saved, reply, conversation_id)
 
     # Session/profile loading --------------------------------------------------
-    def _load(self, session_id: str) -> tuple[SessionState, UserProfile]:
+    async def _load(self, session_id: str) -> tuple[SessionState, UserProfile]:
         session = self.sessions.get_session(session_id)
         if session is None:
             raise NotFoundError(f"Session {session_id} not found")
-        profile = self.profiles.get_profile(session.user_id)
-        if profile is None:
-            raise NotFoundError(f"Profile {session.user_id} not found")
-        if session.profile_version != profile.profile_version:
+        snapshot = await self.profile_manager.load_profile(
+            LoadProfileRequest(user_id=session.user_id)
+        )
+        profile = snapshot.profile
+        if session.profile_version != snapshot.profile_version:
             session = self._resync_session(session, profile)
         return session, profile
 
@@ -334,35 +339,57 @@ class OrchestratorAgent:
         session.support_format = profile.support_format
         return self.sessions.save_session(session)
 
-    def _commit_user_profile(
-        self, profile: UserProfile, session: SessionState
+    async def _write_user_data(
+        self,
+        session: SessionState,
+        profile: UserProfile,
+        changes: ProfileChanges,
     ) -> UserProfile:
-        profile.reports = ProfileReports()
-        profile.potential_gaps = []
-        updated = self.profiles.save_profile(
-            profile, profile.profile_version, bump=True
-        )
-        session.profile_version = updated.profile_version
-        self._clear_derived(session)
-        return updated
-
-    def _save_derived(
-        self, profile: UserProfile, session: SessionState
-    ) -> tuple[UserProfile, bool]:
-        profile.reports = ProfileReports(
-            interest=session.interest_report,
-            competency=session.competency_report,
-            recommendation=session.recommendation,
-        )
-        try:
-            updated = self.profiles.save_profile(
-                profile, profile.profile_version, bump=False
+        result = await self.profile_manager.write_profile(
+            ProfileWriteRequest(
+                user_id=profile.user_id,
+                expected_version=profile.profile_version,
+                mode=ProfileWriteMode.USER_DATA,
+                changes=changes,
             )
-        except VersionConflictError as exc:
-            self._fail(session, str(exc))
-            return profile, False
-        session.profile_version = updated.profile_version
-        return updated, True
+        )
+        if result.status == ProfileWriteOutcome.REJECTED:
+            self._raise_write_error(result, profile.profile_version)
+        session.profile_version = result.profile_version
+        if result.changed:
+            self._clear_derived(session)
+        return result.profile or profile
+
+    async def _write_derived(
+        self,
+        session: SessionState,
+        profile: UserProfile,
+    ) -> bool:
+        result = await self.profile_manager.write_profile(
+            ProfileWriteRequest(
+                user_id=profile.user_id,
+                expected_version=profile.profile_version,
+                mode=ProfileWriteMode.DERIVED,
+                derived_state=ProfileDerivedState(
+                    interest_report=session.interest_report,
+                    competency_report=session.competency_report,
+                    recommendation=session.recommendation,
+                ),
+            )
+        )
+        if result.status == ProfileWriteOutcome.REJECTED:
+            self._fail(session, result.reason or "Profile write failed")
+            return False
+        session.profile_version = result.profile_version
+        return True
+
+    @staticmethod
+    def _raise_write_error(result: ProfileWriteResult, expected_version: int) -> None:
+        if result.actual_version is not None:
+            raise VersionConflictError(
+                result.user_id, expected_version, result.actual_version
+            )
+        raise NotFoundError(result.reason or f"Profile {result.user_id} not found")
 
     @staticmethod
     def _clear_derived(session: SessionState) -> None:
@@ -425,34 +452,37 @@ class OrchestratorAgent:
             logger.warning("Intake extraction failed: %s", exc)
             return None
 
-    def _apply_extraction(
+    def _apply_extraction_changes(
         self,
-        profile: UserProfile,
+        changes: ProfileChanges,
         session: SessionState,
         extraction: IntakeExtraction,
-    ) -> bool:
-        profile_changed = False
+    ) -> None:
         if extraction.goal_known is not None and not session.selected_direction:
             session.goal_known = extraction.goal_known
+            if extraction.goal_known is False:
+                session.target_direction = None
+                session.selected_direction = None
+                changes.clear_selected_direction = True
         if extraction.target_direction:
-            session.target_direction = extraction.target_direction.strip()
-            session.goal_known = True
-            profile_changed |= self._set_selected_direction(
-                profile, session, extraction.target_direction
-            )
+            direction = extraction.target_direction.strip()
+            if direction:
+                session.target_direction = direction
+                session.selected_direction = direction
+                session.goal_known = True
+                changes.selected_direction = direction
         if extraction.selected_direction:
-            profile_changed |= self._set_selected_direction(
-                profile, session, extraction.selected_direction
-            )
+            direction = extraction.selected_direction.strip()
+            if direction:
+                session.target_direction = direction
+                session.selected_direction = direction
+                session.goal_known = True
+                changes.selected_direction = direction
         if extraction.support_format is not None:
-            profile_changed |= self._set_support_format(
-                profile, session, extraction.support_format
-            )
+            session.support_format = extraction.support_format
+            changes.support_format = extraction.support_format
         if not extraction.profile_updates.is_empty():
-            profile_changed |= self._merge_profile_updates(
-                profile, extraction.profile_updates
-            )
-        return profile_changed
+            changes.updates = extraction.profile_updates
 
     # Workflow -----------------------------------------------------------------
     async def _advance(
@@ -473,8 +503,13 @@ class OrchestratorAgent:
                 session.stage = WorkflowStage.AWAITING_CLARIFICATION
                 session.pending_questions = [DIRECTION_QUESTION]
                 return
-            if self._set_selected_direction(profile, session, session.target_direction):
-                profile = self._commit_user_profile(profile, session)
+            direction = session.target_direction
+            session.selected_direction = direction
+            profile = await self._write_user_data(
+                session,
+                profile,
+                ProfileChanges(selected_direction=direction),
+            )
 
         if session.selected_direction:
             await self._continue_with_direction(session, profile, conversation_id)
@@ -561,8 +596,7 @@ class OrchestratorAgent:
                     conversation_id,
                 )
 
-        profile, saved = self._save_derived(profile, session)
-        if not saved:
+        if not await self._write_derived(session, profile):
             return
 
         reports = [
@@ -648,14 +682,10 @@ class OrchestratorAgent:
             session.pending_questions = self._questions_for(report.missing_fields)
             return False
 
+        if not await self._write_derived(session, profile):
+            return False
         session.gap_analysis_direction = selected
-        profile.potential_gaps = report.potential_gaps
-        if report.transferable_skills:
-            profile.transferable_skills = [
-                self._skill_from_assessment(item) for item in report.transferable_skills
-            ]
-        _, saved = self._save_derived(profile, session)
-        return saved
+        return True
 
     async def _run_plan(
         self,
@@ -730,7 +760,7 @@ class OrchestratorAgent:
 
         session.stage = WorkflowStage.COMPLETED
         session.pending_questions = []
-        self._save_derived(profile, session)
+        await self._write_derived(session, profile)
 
     def _interest_report_is_current(
         self, session: SessionState, profile: UserProfile
@@ -753,140 +783,7 @@ class OrchestratorAgent:
             and session.gap_analysis_direction is None
         )
 
-    # Profile mutation ---------------------------------------------------------
-    def _merge_profile_updates(
-        self, profile: UserProfile, updates: ProfileUpdateFields
-    ) -> bool:
-        changed = False
-        if updates.work_experience is not None:
-            if profile.work_experience != updates.work_experience:
-                profile.work_experience = updates.work_experience
-                changed = True
-        if updates.declared_skills is not None:
-            merged, skills_changed = self._merge_skills(
-                profile.declared_skills, updates.declared_skills
-            )
-            if skills_changed:
-                profile.declared_skills = merged
-                changed = True
-        if updates.transferable_skills is not None:
-            merged, skills_changed = self._merge_skills(
-                profile.transferable_skills, updates.transferable_skills
-            )
-            if skills_changed:
-                profile.transferable_skills = merged
-                changed = True
-        for field_name in (
-            "interests",
-            "motivations",
-            "preferred_tasks",
-            "constraints",
-            "target_competencies",
-            "notes",
-        ):
-            values = getattr(updates, field_name)
-            if values is not None:
-                merged, list_changed = self._merge_strings(
-                    getattr(profile, field_name), values
-                )
-                if list_changed:
-                    setattr(profile, field_name, merged)
-                    changed = True
-        if updates.preferred_environment is not None:
-            if profile.preferred_environment != updates.preferred_environment:
-                profile.preferred_environment = updates.preferred_environment
-                changed = True
-        return changed
-
-    @staticmethod
-    def _merge_skills(
-        existing: list[Skill], incoming: list[Skill]
-    ) -> tuple[list[Skill], bool]:
-        result = list(existing)
-        index = {skill.name.strip().lower(): i for i, skill in enumerate(result)}
-        changed = False
-        for skill in incoming:
-            key = skill.name.strip().lower()
-            if not key:
-                continue
-            if key in index:
-                if result[index[key]] != skill:
-                    result[index[key]] = skill
-                    changed = True
-            else:
-                index[key] = len(result)
-                result.append(skill)
-                changed = True
-        return result, changed
-
-    @staticmethod
-    def _merge_strings(
-        existing: list[str], incoming: list[str]
-    ) -> tuple[list[str], bool]:
-        result = list(existing)
-        seen = {item.strip().lower() for item in result}
-        changed = False
-        for item in incoming:
-            cleaned = item.strip()
-            if not cleaned:
-                continue
-            key = cleaned.lower()
-            if key in seen:
-                continue
-            seen.add(key)
-            result.append(cleaned)
-            changed = True
-        return result, changed
-
-    def _set_selected_direction(
-        self,
-        profile: UserProfile,
-        session: SessionState,
-        direction: str,
-        rationale: str | None = None,
-    ) -> bool:
-        cleaned = direction.strip()
-        if not cleaned:
-            return False
-        session.goal_known = True
-        session.target_direction = cleaned
-        session.selected_direction = cleaned
-        current = profile.selected_direction
-        if (
-            current is not None
-            and current.name.lower() == cleaned.lower()
-            and current.status == DirectionStatus.CONFIRMED
-        ):
-            return False
-        profile.selected_direction = SelectedDirection(
-            name=cleaned,
-            status=DirectionStatus.CONFIRMED,
-            rationale=rationale,
-            confirmed_at=utc_now(),
-        )
-        return True
-
-    def _set_support_format(
-        self,
-        profile: UserProfile,
-        session: SessionState,
-        support_format: SupportFormat,
-    ) -> bool:
-        session.support_format = support_format
-        if profile.support_format == support_format:
-            return False
-        profile.support_format = support_format
-        return True
-
     # Helpers ------------------------------------------------------------------
-    @staticmethod
-    def _skill_from_assessment(item: SkillAssessment) -> Skill:
-        return Skill(
-            name=item.name,
-            level=item.level,
-            evidence=item.evidence,
-        )
-
     @staticmethod
     def _questions_for(fields: list[str]) -> list[str]:
         questions: list[str] = []

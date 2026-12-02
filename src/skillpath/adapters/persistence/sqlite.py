@@ -167,6 +167,8 @@ class SqliteStore:
                     ),
                 )
             except sqlite3.IntegrityError as exc:
+                if "foreign key" in str(exc).lower():
+                    raise NotFoundError(f"Profile {session.user_id} not found") from exc
                 raise ConflictError(
                     f"Session {session.session_id} already exists"
                 ) from exc

@@ -4,11 +4,10 @@ Initial backend implementation of SkillPath, a multi-agent service that helps
 professionals review their competences, choose a development direction, identify gaps
 and generate a personalised learning plan.
 
-This repository originally contained two design documents: `raport.md` (the SkillPath
-design report) and `initial.md` (an early code sketch). The implementation follows the
-agents and actions described in `raport.md`; the sketch informed only the idea of a
-free-LLM fallback chain and bounded concurrency. All implementation code, prompts,
-API messages and documentation are in English.
+This repository contains the SkillPath design report (`report.md`). The implementation
+follows the actors and actions described there; the early project sketch informed only
+the idea of a free-LLM fallback chain and bounded concurrency. All implementation code,
+prompts, API messages and documentation are in English.
 
 ## What the service does
 
@@ -25,18 +24,23 @@ API messages and documentation are in English.
 - Runs fully offline with a deterministic fake LLM, or against a configurable
   OpenAI-compatible fallback chain (for example Groq and OpenRouter).
 
-## Agents
+## Components
 
-| Agent | Responsibility | Main operation |
+| Component | Responsibility | Main operation |
 |---|---|---|
-| `OrchestratorAgent` | Dialogue, intake, workflow state, profile management, result integration | Session turns, direction selection, support format |
+| `OrchestratorAgent` | Dialogue, intake, workflow state and result integration | Session turns, direction selection, support format |
+| `ProfileManager` | Profile loading, validation, versioning and persistence | `load_profile`, `write_profile` |
 | `InterestAgent` | Interests, motivations, preferences and candidate directions | `assess(InterestContext)` |
 | `CompetencyAgent` | Declared skills, transferable skills and gaps | `assess(CompetencyContext)` |
 | `RecommendationAgent` | Roadmaps, plans and recommendations | `generate(RecommendationContext)` |
 
-The orchestrator is the only component that writes the profile. Specialist agents read
-a profile snapshot and return reports. Every report carries the profile version and
-conversation id that produced it.
+`ProfileManager` is the only component that writes the profile. The orchestrator sends
+typed, in-process requests (`ProfileWriteRequest`, `LoadProfileRequest`) and receives
+snapshots or commit/rejection results. Specialist agents read a snapshot and return
+reports. Every report carries the profile version and conversation id that produced it.
+
+Profile CRUD endpoints call `ProfileManager` directly. Session and workflow endpoints
+call the orchestrator.
 
 ## Workflow
 
@@ -78,14 +82,14 @@ rebuilds results.
 src/skillpath/
   main.py                     FastAPI app factory and lifespan wiring
   config.py                   Environment settings
-  domain/                     Enums, contracts, errors, commands
-  ports/                      LLM and repository interfaces
-  agents/                     Orchestrator and specialist agents
+  domain/                     Enums, contracts, profile messages, errors, commands
+  ports/                      LLM, repository and profile manager interfaces
+  agents/                     Orchestrator, ProfileManager and specialist agents
   adapters/llm/               Fake and OpenAI-compatible fallback LLM adapters
   adapters/persistence/       SQLite profile, session and audit storage
   api/                        HTTP routes and request schemas
   prompts/                    English system prompts
-tests/                        Agent, LLM, orchestrator and API tests
+tests/                        Agent, profile manager, LLM, orchestrator and API tests
 ```
 
 ## Setup
@@ -279,6 +283,7 @@ The suite covers:
 - agent success, invalid JSON repair and failure paths;
 - fallback ordering, malformed responses and semaphore concurrency;
 - discovery concurrency, known-target flow, clarification and profile updates;
+- profile manager user-data/derived writes, merging and staleness rejection;
 - optimistic concurrency and recommendation freshness;
 - HTTP endpoints, direct worker calls and persistence across restarts.
 
@@ -290,5 +295,5 @@ The suite covers:
 - Free-text intake uses one LLM extraction step and should be extended for richer
   profile correction flows.
 - The fake provider is deterministic and intended for development, tests and demos.
-- `raport.md` and `initial.md` are the original Polish source documents and were left
-  unchanged; this implementation, its prompts, responses and documentation are English.
+- `report.md` is the original design source and remains in Polish; this implementation,
+  its prompts, responses and documentation are English.
