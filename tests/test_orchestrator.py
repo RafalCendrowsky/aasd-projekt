@@ -11,21 +11,15 @@ from skillpath.agents.orchestrator import OrchestratorAgent
 from skillpath.agents.profile_manager import ProfileManager
 from skillpath.agents.recommendation import RecommendationAgent
 from skillpath.domain.commands import MessageCommand
-from skillpath.domain.enums import (
-    ProfileWriteMode,
-    Status,
-    SupportFormat,
-    WorkflowStage,
-)
+from skillpath.domain.enums import Status, SupportFormat, WorkflowStage
 from skillpath.domain.errors import VersionConflictError
-from skillpath.domain.models import ProfileUpdateFields, Skill, WorkExperience
-from skillpath.domain.profile_messages import (
-    CreateProfileRequest,
-    LoadProfileRequest,
-    ProfileSnapshot,
-    ProfileWriteRequest,
-    ProfileWriteResult,
+from skillpath.domain.models import (
+    ProfileUpdateFields,
+    Skill,
+    UserProfile,
+    WorkExperience,
 )
+from skillpath.domain.profile_messages import ProfileChanges, ProfileDerivedState
 
 
 def build_orchestrator(llm=None):
@@ -46,19 +40,38 @@ def build_orchestrator(llm=None):
 class RecordingProfileManager:
     def __init__(self, inner: ProfileManager) -> None:
         self.inner = inner
-        self.requests = []
+        self.calls: list[str] = []
 
-    async def create_profile(self, request: CreateProfileRequest) -> ProfileSnapshot:
-        self.requests.append(request)
-        return await self.inner.create_profile(request)
+    async def create(
+        self,
+        *,
+        user_id: str | None = None,
+        initial: ProfileUpdateFields | None = None,
+    ) -> UserProfile:
+        self.calls.append("create")
+        return await self.inner.create(user_id=user_id, initial=initial)
 
-    async def load_profile(self, request: LoadProfileRequest) -> ProfileSnapshot:
-        self.requests.append(request)
-        return await self.inner.load_profile(request)
+    async def load(self, user_id: str) -> UserProfile:
+        self.calls.append("load")
+        return await self.inner.load(user_id)
 
-    async def write_profile(self, request: ProfileWriteRequest) -> ProfileWriteResult:
-        self.requests.append(request)
-        return await self.inner.write_profile(request)
+    async def update_user_data(
+        self,
+        user_id: str,
+        expected_version: int,
+        changes: ProfileChanges,
+    ) -> UserProfile:
+        self.calls.append("update_user_data")
+        return await self.inner.update_user_data(user_id, expected_version, changes)
+
+    async def update_derived(
+        self,
+        user_id: str,
+        expected_version: int,
+        derived: ProfileDerivedState,
+    ) -> UserProfile:
+        self.calls.append("update_derived")
+        return await self.inner.update_derived(user_id, expected_version, derived)
 
 
 def build_orchestrator_with_manager(profile_manager, store):
@@ -141,17 +154,10 @@ def test_orchestrator_uses_profile_manager_requests():
     )
 
     assert result.stage == WorkflowStage.COMPLETED
-    assert any(
-        isinstance(request, CreateProfileRequest) for request in recorder.requests
-    )
-    assert any(isinstance(request, LoadProfileRequest) for request in recorder.requests)
-    write_modes = {
-        request.mode
-        for request in recorder.requests
-        if isinstance(request, ProfileWriteRequest)
-    }
-    assert ProfileWriteMode.USER_DATA in write_modes
-    assert ProfileWriteMode.DERIVED in write_modes
+    assert "create" in recorder.calls
+    assert "load" in recorder.calls
+    assert "update_user_data" in recorder.calls
+    assert "update_derived" in recorder.calls
     session_store.close()
 
 

@@ -28,19 +28,19 @@ prompts, API messages and documentation are in English.
 
 | Component | Responsibility | Main operation |
 |---|---|---|
-| `OrchestratorAgent` | Dialogue, intake, workflow state and result integration | Session turns, direction selection, support format |
-| `ProfileManager` | Profile loading, validation, versioning and persistence | `load_profile`, `write_profile` |
+| `OrchestratorAgent` | Dialogue, intake, workflow state, profile lifecycle and result integration | Session turns, direction selection, support format |
+| `ProfileManager` | Profile loading, validation, versioning and persistence | `load`, `update_user_data`, `update_derived` |
 | `InterestAgent` | Interests, motivations, preferences and candidate directions | `assess(InterestContext)` |
 | `CompetencyAgent` | Declared skills, transferable skills and gaps | `assess(CompetencyContext)` |
 | `RecommendationAgent` | Roadmaps, plans and recommendations | `generate(RecommendationContext)` |
 
-`ProfileManager` is the only component that writes the profile. The orchestrator sends
-typed, in-process requests (`ProfileWriteRequest`, `LoadProfileRequest`) and receives
-snapshots or commit/rejection results. Specialist agents read a snapshot and return
-reports. Every report carries the profile version and conversation id that produced it.
+`ProfileManager` is the only component that writes the profile. The orchestrator creates
+profiles on demand, sends typed changes and derived reports, and receives updated
+profiles. Specialist agents read a snapshot and return reports. Every report carries the
+profile version and conversation id that produced it.
 
-Profile CRUD endpoints call `ProfileManager` directly. Session and workflow endpoints
-call the orchestrator.
+Profile, session and workflow endpoints call the orchestrator. A session for an unknown
+user creates a default profile first.
 
 ## Workflow
 
@@ -85,7 +85,7 @@ src/skillpath/
   domain/                     Enums, contracts, profile messages, errors, commands
   ports/                      LLM, repository and profile manager interfaces
   agents/                     Orchestrator, ProfileManager and specialist agents
-  adapters/llm/               Fake and OpenAI-compatible fallback LLM adapters
+  adapters/llm/               LangChain fake and OpenAI-compatible fallback models
   adapters/persistence/       SQLite profile, session and audit storage
   api/                        HTTP routes and request schemas
   prompts/                    English system prompts
@@ -260,15 +260,17 @@ curl -X POST http://127.0.0.1:8000/sessions/SESSION_ID/messages \
 
 ## LLM routing
 
-`SKILLPATH_LLM_PROVIDER=openai-compatible` uses the ordered `SKILLPATH_LLM_CHAIN`.
-Each entry is tried in order. Timeouts, HTTP errors, malformed responses and empty
-completions move the request to the next provider. A global async semaphore limits
-simultaneous provider calls to `SKILLPATH_LLM_MAX_CONCURRENCY`. When all providers
-fail, the affected agent returns `status: "FAILED"` with a reason instead of inventing
-content.
+`SKILLPATH_LLM_PROVIDER=openai-compatible` uses LangChain `ChatOpenAI` models built from
+the ordered `SKILLPATH_LLM_CHAIN`. The first model is composed with
+`with_fallbacks`, so timeouts, HTTP errors, malformed responses and empty completions
+move the request to the next provider after the configured backoff. A global async
+semaphore limits simultaneous provider calls to `SKILLPATH_LLM_MAX_CONCURRENCY`. When
+all providers fail, the affected agent returns `status: "FAILED"` with a reason instead
+of inventing content.
 
-Every agent asks for a JSON object, strips optional Markdown fences, validates it with
-Pydantic and makes one repair attempt before reporting a failure.
+Every agent uses LangChain `ChatPromptTemplate` and `PydanticOutputParser`. The output is
+validated against the expected model and one LangChain repair attempt is made before
+reporting a failure.
 
 ## Tests
 

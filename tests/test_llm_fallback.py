@@ -22,7 +22,27 @@ def request() -> LLMRequest:
 def success_response() -> httpx.Response:
     return httpx.Response(
         200,
-        json={"choices": [{"message": {"content": '{"ok": true}'}}]},
+        json={
+            "id": "chatcmpl-test",
+            "object": "chat.completion",
+            "created": 0,
+            "model": "test-model",
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": '{"ok": true}',
+                    },
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {
+                "prompt_tokens": 1,
+                "completion_tokens": 1,
+                "total_tokens": 2,
+            },
+        },
     )
 
 
@@ -133,3 +153,44 @@ def test_malformed_response_triggers_fallback():
             await client.aclose()
 
     assert asyncio.run(scenario()) == '{"ok": true}'
+
+
+def test_empty_completion_triggers_fallback():
+    seen: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.host)
+        if request.url.host == "first.example":
+            return httpx.Response(
+                200,
+                json={
+                    "id": "chatcmpl-empty",
+                    "object": "chat.completion",
+                    "created": 0,
+                    "model": "test-model",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {"role": "assistant", "content": ""},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                },
+            )
+        return success_response()
+
+    async def scenario():
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        llm = OpenAICompatibleLLM(
+            [entry("first"), entry("second")],
+            max_concurrency=2,
+            backoff_seconds=0,
+            client=client,
+        )
+        try:
+            return await llm.complete(request())
+        finally:
+            await client.aclose()
+
+    assert asyncio.run(scenario()) == '{"ok": true}'
+    assert seen == ["first.example", "second.example"]

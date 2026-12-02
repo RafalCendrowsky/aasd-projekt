@@ -1,31 +1,65 @@
+import asyncio
 import inspect
 import json
 import re
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from typing import Any
+
+from langchain_core.callbacks import CallbackManagerForLLMRun
+from langchain_core.language_models import BaseChatModel
+from langchain_core.messages import AIMessage, BaseMessage, SystemMessage
+from langchain_core.outputs import ChatGeneration, ChatResult
+from pydantic import Field
 
 from skillpath.domain.errors import LLMUnavailableError
 from skillpath.ports.llm import LLMRequest
 
 ResponseValue = str | dict[str, Any] | list[Any] | Callable[[LLMRequest], Any]
 
+ACTION_MARKERS = {
+    "intake coordinator": "intake",
+    "interest analyst": "interest",
+    "competency analyst": "competency",
+    "recommendation planner": "recommendation",
+}
 
-class FakeLLM:
-    """Deterministic offline LLM used for tests and local demos."""
 
-    def __init__(
+class FakeLLM(BaseChatModel):
+    """Deterministic offline LangChain chat model used for tests and local demos."""
+
+    responses: dict[str, Any] = Field(default_factory=dict)
+    fail_actions: set[str] = Field(default_factory=set)
+    handler: Any = None
+    calls: list[LLMRequest] = Field(default_factory=list)
+
+    @property
+    def _llm_type(self) -> str:
+        return "skillpath-fake"
+
+    def _generate(
         self,
-        responses: dict[str, ResponseValue] | None = None,
-        *,
-        fail_actions: set[str] | None = None,
-        handler: Callable[[LLMRequest], Awaitable[str]] | None = None,
-    ) -> None:
-        self.responses = responses or {}
-        self.fail_actions = fail_actions or set()
-        self.handler = handler
-        self.calls: list[LLMRequest] = []
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: CallbackManagerForLLMRun | None = None,
+        **kwargs: Any,
+    ) -> ChatResult:
+        return asyncio.run(
+            self._agenerate(
+                messages,
+                stop=stop,
+                run_manager=run_manager,
+                **kwargs,
+            )
+        )
 
-    async def complete(self, request: LLMRequest) -> str:
+    async def _agenerate(
+        self,
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: CallbackManagerForLLMRun | None = None,
+        **kwargs: Any,
+    ) -> ChatResult:
+        request = _request_from_messages(messages, kwargs)
         self.calls.append(request)
         base_action = request.action.split(".")[0]
 
@@ -33,18 +67,32 @@ class FakeLLM:
             raise LLMUnavailableError(f"Fake failure for action {base_action}")
 
         if self.handler is not None:
-            return await self.handler(request)
+            text = await self.handler(request)
+        else:
+            configured = self.responses.get(request.action)
+            if configured is None:
+                configured = self.responses.get(base_action)
+            if configured is not None:
+                text = await self._render(configured, request)
+            else:
+                text = self._default_response(base_action, request)
 
-        configured = self.responses.get(request.action)
-        if configured is None:
-            configured = self.responses.get(base_action)
-        if configured is not None:
-            return await self._render(configured, request)
-
-        return self._default_response(base_action, request)
+        return ChatResult(generations=[ChatGeneration(message=AIMessage(content=text))])
 
     async def aclose(self) -> None:
         return None
+
+    async def complete(self, request: LLMRequest) -> str:
+        """Compatibility shim for older callers and fallback tests."""
+
+        result = await self.ainvoke(
+            [
+                SystemMessage(content=request.system_prompt),
+                _human(request.user_prompt, request.action),
+            ],
+            temperature=request.temperature,
+        )
+        return _message_text(result)
 
     async def _render(self, value: ResponseValue, request: LLMRequest) -> str:
         if callable(value):
@@ -67,6 +115,75 @@ class FakeLLM:
         if action == "intake":
             return json.dumps(_default_intake(context))
         return json.dumps({"status": "COMPLETED"})
+
+
+def _human(content: str, action: str) -> BaseMessage:
+    from langchain_core.messages import HumanMessage
+
+    return HumanMessage(
+        content=content,
+        additional_kwargs={"action": action},
+    )
+
+
+def _request_from_messages(
+    messages: list[BaseMessage], kwargs: dict[str, Any]
+) -> LLMRequest:
+    temperature = kwargs.get("temperature")
+    if temperature is None:
+        temperature = 0.2
+    return LLMRequest(
+        action=_action_from_messages(messages),
+        system_prompt=_system_text(messages),
+        user_prompt=_user_text(messages),
+        temperature=float(temperature),
+    )
+
+
+def _action_from_messages(messages: list[BaseMessage]) -> str:
+    for message in reversed(messages):
+        action = message.additional_kwargs.get("action")
+        if isinstance(action, str) and action:
+            return action
+    system_text = "\n".join(
+        _message_text(message)
+        for message in messages
+        if isinstance(message, SystemMessage)
+    ).lower()
+    for marker, action in ACTION_MARKERS.items():
+        if marker in system_text:
+            return action
+    return "unknown"
+
+
+def _system_text(messages: list[BaseMessage]) -> str:
+    return "\n".join(
+        _message_text(message)
+        for message in messages
+        if isinstance(message, SystemMessage)
+    )
+
+
+def _user_text(messages: list[BaseMessage]) -> str:
+    for message in reversed(messages):
+        if not isinstance(message, SystemMessage):
+            return _message_text(message)
+    return ""
+
+
+def _message_text(message: BaseMessage) -> str:
+    content = message.content
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for part in content:
+            if isinstance(part, str):
+                parts.append(part)
+            elif isinstance(part, dict) and isinstance(part.get("text"), str):
+                parts.append(part["text"])
+        return "".join(parts)
+    return ""
 
 
 def _context_from_prompt(prompt: str) -> dict[str, Any]:

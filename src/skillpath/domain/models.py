@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pydantic import Field
 
@@ -11,6 +11,12 @@ from .enums import (
     SupportFormat,
     WorkflowStage,
 )
+
+if TYPE_CHECKING:
+    from .profile_messages import ProfileChanges
+
+
+MAX_CONVERSATION_TURNS = 100
 
 
 class Skill(ApiModel):
@@ -165,6 +171,37 @@ class IntakeExtraction(ApiModel):
     profile_updates: ProfileUpdateFields = Field(default_factory=ProfileUpdateFields)
     confidence: float = Field(default=0.0, ge=0.0, le=1.0)
 
+    def apply_to(
+        self,
+        session: "SessionState",
+        changes: "ProfileChanges",
+    ) -> None:
+        if self.goal_known is not None and not session.selected_direction:
+            session.goal_known = self.goal_known
+            if self.goal_known is False:
+                session.target_direction = None
+                session.selected_direction = None
+                changes.clear_selected_direction = True
+        if self.target_direction:
+            direction = self.target_direction.strip()
+            if direction:
+                session.target_direction = direction
+                session.selected_direction = direction
+                session.goal_known = True
+                changes.selected_direction = direction
+        if self.selected_direction:
+            direction = self.selected_direction.strip()
+            if direction:
+                session.target_direction = direction
+                session.selected_direction = direction
+                session.goal_known = True
+                changes.selected_direction = direction
+        if self.support_format is not None:
+            session.support_format = self.support_format
+            changes.support_format = self.support_format
+        if not self.profile_updates.is_empty():
+            changes.updates = self.profile_updates
+
 
 class Turn(ApiModel):
     role: str
@@ -190,6 +227,25 @@ class SessionState(ApiModel):
     last_error: str | None = None
     created_at: datetime = Field(default_factory=utc_now)
     updated_at: datetime = Field(default_factory=utc_now)
+
+    def reset_derived(self) -> None:
+        self.interest_report = None
+        self.competency_report = None
+        self.recommendation = None
+        self.gap_analysis_direction = None
+        self.pending_questions = []
+        self.last_error = None
+        self.stage = WorkflowStage.INTAKE
+
+    def append_turn(self, role: str, content: str) -> None:
+        self.conversation.append(Turn(role=role, content=content))
+        if len(self.conversation) > MAX_CONVERSATION_TURNS:
+            self.conversation = self.conversation[-MAX_CONVERSATION_TURNS:]
+
+    def mark_failed(self, reason: str) -> None:
+        self.stage = WorkflowStage.FAILED
+        self.last_error = reason
+        self.pending_questions = []
 
 
 class InterestContext(ApiModel):
@@ -248,6 +304,41 @@ class TurnResult(ApiModel):
     support_format: SupportFormat | None = None
     last_error: str | None = None
 
+    @classmethod
+    def from_session(
+        cls,
+        session: SessionState,
+        reply: str,
+        conversation_id: str,
+    ) -> "TurnResult":
+        if session.stage == WorkflowStage.FAILED:
+            status = Status.FAILED
+        elif session.stage == WorkflowStage.AWAITING_CLARIFICATION:
+            status = Status.INCOMPLETE
+        else:
+            status = Status.COMPLETED
+        candidates = (
+            list(session.interest_report.candidate_directions)
+            if session.interest_report
+            else []
+        )
+        return cls(
+            session_id=session.session_id,
+            conversation_id=conversation_id,
+            stage=session.stage,
+            status=status,
+            reply=reply,
+            profile_version=session.profile_version,
+            pending_questions=session.pending_questions,
+            candidate_directions=candidates,
+            interest_report=session.interest_report,
+            competency_report=session.competency_report,
+            recommendation=session.recommendation,
+            selected_direction=session.selected_direction,
+            support_format=session.support_format,
+            last_error=session.last_error,
+        )
+
 
 class AuditRecord(ApiModel):
     conversation_id: str
@@ -258,3 +349,24 @@ class AuditRecord(ApiModel):
     profile_version: int
     payload: dict[str, Any] = Field(default_factory=dict)
     created_at: datetime = Field(default_factory=utc_now)
+
+    @classmethod
+    def from_report(
+        cls,
+        *,
+        session: "SessionState",
+        conversation_id: str,
+        agent: str,
+        status: Status,
+        profile_version: int,
+        report: Any,
+    ) -> "AuditRecord":
+        return cls(
+            conversation_id=conversation_id,
+            user_id=session.user_id,
+            session_id=session.session_id,
+            agent=agent,
+            status=status,
+            profile_version=profile_version,
+            payload=report.model_dump(mode="json", by_alias=True),
+        )

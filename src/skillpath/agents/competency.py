@@ -1,39 +1,18 @@
 from skillpath.domain.enums import Status
-from skillpath.domain.errors import LLMError
 from skillpath.domain.models import CompetencyContext, CompetencyReport
-from skillpath.ports.llm import LLMPort
 
+from .analysis import AnalysisAgent
 from .common import ensure_missing_fields
-from .generation import generate_model
-from .prompts import load_prompt
 
 
-class CompetencyAgent:
+class CompetencyAgent(AnalysisAgent[CompetencyContext, CompetencyReport]):
     name = "competency"
+    prompt_name = "competency.txt"
+    schema = CompetencyReport
 
-    def __init__(self, llm: LLMPort) -> None:
-        self.llm = llm
-        self.system_prompt = load_prompt("competency.txt")
-
-    async def assess(self, context: CompetencyContext) -> CompetencyReport:
-        try:
-            report = await generate_model(
-                self.llm,
-                action="competency",
-                system_prompt=self.system_prompt,
-                context=context.model_dump(mode="json", by_alias=True),
-                schema=CompetencyReport,
-            )
-        except LLMError as exc:
-            return CompetencyReport(
-                status=Status.FAILED,
-                profile_version=context.profile_version,
-                conversation_id=context.conversation_id,
-                reason=str(exc),
-            )
-
-        report.profile_version = context.profile_version
-        report.conversation_id = context.conversation_id
+    def postprocess(
+        self, report: CompetencyReport, context: CompetencyContext
+    ) -> CompetencyReport:
         if (
             report.status == Status.COMPLETED
             and context.include_gaps

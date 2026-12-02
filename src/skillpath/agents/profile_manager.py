@@ -1,11 +1,7 @@
 import uuid
 
 from skillpath.domain.base import utc_now
-from skillpath.domain.enums import (
-    DirectionStatus,
-    ProfileWriteMode,
-    ProfileWriteOutcome,
-)
+from skillpath.domain.enums import DirectionStatus
 from skillpath.domain.errors import NotFoundError, VersionConflictError
 from skillpath.domain.models import (
     ProfileReports,
@@ -15,15 +11,7 @@ from skillpath.domain.models import (
     SkillAssessment,
     UserProfile,
 )
-from skillpath.domain.profile_messages import (
-    CreateProfileRequest,
-    LoadProfileRequest,
-    ProfileChanges,
-    ProfileDerivedState,
-    ProfileSnapshot,
-    ProfileWriteRequest,
-    ProfileWriteResult,
-)
+from skillpath.domain.profile_messages import ProfileChanges, ProfileDerivedState
 from skillpath.ports.repository import ProfileRepository
 
 
@@ -33,82 +21,68 @@ class ProfileManager:
     def __init__(self, profiles: ProfileRepository) -> None:
         self.profiles = profiles
 
-    async def create_profile(self, request: CreateProfileRequest) -> ProfileSnapshot:
-        user_id = request.user_id or f"user-{uuid.uuid4().hex[:12]}"
+    async def create(
+        self,
+        *,
+        user_id: str | None = None,
+        initial: ProfileUpdateFields | None = None,
+    ) -> UserProfile:
+        resolved_id = user_id or f"user-{uuid.uuid4().hex[:12]}"
         now = utc_now()
         profile = UserProfile(
-            user_id=user_id,
+            user_id=resolved_id,
             created_at=now,
             updated_at=now,
         )
-        if request.initial is not None:
-            self._merge_profile_updates(profile, request.initial)
-        created = self.profiles.create_profile(profile)
-        return self._snapshot(created)
+        if initial is not None:
+            self._merge_profile_updates(profile, initial)
+        return self.profiles.create_profile(profile).model_copy(deep=True)
 
-    async def load_profile(self, request: LoadProfileRequest) -> ProfileSnapshot:
-        profile = self.profiles.get_profile(request.user_id)
+    async def load(self, user_id: str) -> UserProfile:
+        return self._get(user_id).model_copy(deep=True)
+
+    async def update_user_data(
+        self,
+        user_id: str,
+        expected_version: int,
+        changes: ProfileChanges,
+    ) -> UserProfile:
+        profile = self._get(user_id)
+        self._check_version(profile, expected_version)
+        if not self._apply_changes(profile, changes):
+            return profile.model_copy(deep=True)
+
+        profile.reports = ProfileReports()
+        profile.potential_gaps = []
+        updated = self.profiles.save_profile(profile, expected_version, bump=True)
+        return updated.model_copy(deep=True)
+
+    async def update_derived(
+        self,
+        user_id: str,
+        expected_version: int,
+        derived: ProfileDerivedState,
+    ) -> UserProfile:
+        profile = self._get(user_id)
+        self._check_version(profile, expected_version)
+        self._apply_derived_state(profile, derived)
+        updated = self.profiles.save_profile(profile, expected_version, bump=False)
+        return updated.model_copy(deep=True)
+
+    def _get(self, user_id: str) -> UserProfile:
+        profile = self.profiles.get_profile(user_id)
         if profile is None:
-            raise NotFoundError(f"Profile {request.user_id} not found")
-        return self._snapshot(profile)
+            raise NotFoundError(f"Profile {user_id} not found")
+        return profile
 
-    async def write_profile(self, request: ProfileWriteRequest) -> ProfileWriteResult:
-        profile = self.profiles.get_profile(request.user_id)
-        if profile is None:
-            return ProfileWriteResult(
-                status=ProfileWriteOutcome.REJECTED,
-                user_id=request.user_id,
-                profile_version=0,
-                reason=f"Profile {request.user_id} not found",
+    @staticmethod
+    def _check_version(profile: UserProfile, expected_version: int) -> None:
+        if profile.profile_version != expected_version:
+            raise VersionConflictError(
+                profile.user_id,
+                expected_version,
+                profile.profile_version,
             )
-        if profile.profile_version != request.expected_version:
-            return self._rejected(
-                request,
-                actual_version=profile.profile_version,
-                reason=(
-                    f"Profile version conflict for {request.user_id}: expected "
-                    f"{request.expected_version}, actual {profile.profile_version}"
-                ),
-            )
-
-        if request.mode == ProfileWriteMode.USER_DATA:
-            changed = self._apply_changes(profile, request.changes)
-            if not changed:
-                return ProfileWriteResult(
-                    status=ProfileWriteOutcome.COMMITTED,
-                    user_id=profile.user_id,
-                    profile_version=profile.profile_version,
-                    changed=False,
-                    profile=profile.model_copy(deep=True),
-                )
-            profile.reports = ProfileReports()
-            profile.potential_gaps = []
-            bump = True
-        else:
-            self._apply_derived_state(profile, request.derived_state)
-            changed = True
-            bump = False
-
-        try:
-            updated = self.profiles.save_profile(
-                profile, request.expected_version, bump=bump
-            )
-        except VersionConflictError as exc:
-            return self._rejected(
-                request,
-                actual_version=exc.actual,
-                reason=str(exc),
-            )
-        except NotFoundError as exc:
-            return self._rejected(request, reason=str(exc))
-
-        return ProfileWriteResult(
-            status=ProfileWriteOutcome.COMMITTED,
-            user_id=updated.user_id,
-            profile_version=updated.profile_version,
-            changed=changed,
-            profile=updated.model_copy(deep=True),
-        )
 
     def _apply_changes(
         self, profile: UserProfile, changes: ProfileChanges | None
@@ -254,27 +228,4 @@ class ProfileManager:
             name=item.name,
             level=item.level,
             evidence=item.evidence,
-        )
-
-    @staticmethod
-    def _snapshot(profile: UserProfile) -> ProfileSnapshot:
-        return ProfileSnapshot(
-            user_id=profile.user_id,
-            profile_version=profile.profile_version,
-            profile=profile.model_copy(deep=True),
-        )
-
-    @staticmethod
-    def _rejected(
-        request: ProfileWriteRequest,
-        *,
-        reason: str,
-        actual_version: int | None = None,
-    ) -> ProfileWriteResult:
-        return ProfileWriteResult(
-            status=ProfileWriteOutcome.REJECTED,
-            user_id=request.user_id,
-            profile_version=actual_version or 0,
-            reason=reason,
-            actual_version=actual_version,
         )

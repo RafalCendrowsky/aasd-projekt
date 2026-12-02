@@ -169,7 +169,15 @@ def test_profile_version_conflict(client):
 def test_not_found_responses(client):
     assert client.get("/users/missing/profile").status_code == 404
     assert client.get("/sessions/missing").status_code == 404
-    assert client.post("/users/missing/sessions").status_code == 404
+
+
+def test_session_creates_missing_profile(client):
+    session_id = create_session(client, user_id="new-user")
+    assert session_id
+    profile = client.get("/users/new-user/profile")
+    assert profile.status_code == 200
+    assert profile.json()["userId"] == "new-user"
+    assert profile.json()["profileVersion"] == 1
 
 
 def test_direct_worker_endpoints(client):

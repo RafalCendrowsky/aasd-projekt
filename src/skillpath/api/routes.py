@@ -3,11 +3,8 @@ from fastapi import APIRouter, Depends, Request, status
 from skillpath.agents.competency import CompetencyAgent
 from skillpath.agents.interest import InterestAgent
 from skillpath.agents.orchestrator import OrchestratorAgent
-from skillpath.agents.profile_manager import ProfileManager
 from skillpath.agents.recommendation import RecommendationAgent
 from skillpath.domain.commands import MessageCommand
-from skillpath.domain.enums import ProfileWriteMode, ProfileWriteOutcome
-from skillpath.domain.errors import NotFoundError, VersionConflictError
 from skillpath.domain.models import (
     AuditRecord,
     CompetencyContext,
@@ -20,12 +17,6 @@ from skillpath.domain.models import (
     SessionState,
     TurnResult,
     UserProfile,
-)
-from skillpath.domain.profile_messages import (
-    CreateProfileRequest,
-    LoadProfileRequest,
-    ProfileChanges,
-    ProfileWriteRequest,
 )
 
 from .schemas import (
@@ -42,10 +33,6 @@ router = APIRouter()
 
 def get_orchestrator(request: Request) -> OrchestratorAgent:
     return request.app.state.orchestrator
-
-
-def get_profile_manager(request: Request) -> ProfileManager:
-    return request.app.state.profile_manager
 
 
 def get_interest_agent(request: Request) -> InterestAgent:
@@ -77,52 +64,39 @@ def health(request: Request) -> HealthResponse:
 )
 async def create_user(
     payload: CreateUserRequest,
-    profile_manager: ProfileManager = Depends(get_profile_manager),
+    orchestrator: OrchestratorAgent = Depends(get_orchestrator),
 ) -> UserProfile:
     initial = ProfileUpdateFields(
         **payload.model_dump(exclude={"user_id"}, by_alias=False)
     )
-    snapshot = await profile_manager.create_profile(
-        CreateProfileRequest(user_id=payload.user_id, initial=initial)
+    return await orchestrator.create_user(
+        user_id=payload.user_id,
+        initial=initial,
     )
-    return snapshot.profile
 
 
 @router.get("/users/{user_id}/profile", response_model=UserProfile)
 async def get_profile(
     user_id: str,
-    profile_manager: ProfileManager = Depends(get_profile_manager),
+    orchestrator: OrchestratorAgent = Depends(get_orchestrator),
 ) -> UserProfile:
-    snapshot = await profile_manager.load_profile(LoadProfileRequest(user_id=user_id))
-    return snapshot.profile
+    return await orchestrator.get_profile(user_id)
 
 
 @router.put("/users/{user_id}/profile", response_model=UserProfile)
 async def update_profile(
     user_id: str,
     payload: UpdateProfileRequest,
-    profile_manager: ProfileManager = Depends(get_profile_manager),
+    orchestrator: OrchestratorAgent = Depends(get_orchestrator),
 ) -> UserProfile:
     updates = ProfileUpdateFields(
         **payload.model_dump(exclude={"expected_version"}, by_alias=False)
     )
-    result = await profile_manager.write_profile(
-        ProfileWriteRequest(
-            user_id=user_id,
-            expected_version=payload.expected_version,
-            mode=ProfileWriteMode.USER_DATA,
-            changes=ProfileChanges(updates=updates),
-        )
+    return await orchestrator.update_profile(
+        user_id,
+        updates,
+        expected_version=payload.expected_version,
     )
-    if result.status == ProfileWriteOutcome.REJECTED:
-        if result.actual_version is not None:
-            raise VersionConflictError(
-                user_id, payload.expected_version, result.actual_version
-            )
-        raise NotFoundError(result.reason or f"Profile {user_id} not found")
-    if result.profile is None:
-        raise NotFoundError(f"Profile {user_id} not found")
-    return result.profile
 
 
 @router.post(

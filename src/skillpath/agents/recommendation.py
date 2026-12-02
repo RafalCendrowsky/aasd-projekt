@@ -1,39 +1,21 @@
 from skillpath.domain.enums import Status
-from skillpath.domain.errors import LLMError
 from skillpath.domain.models import RecommendationContext, RecommendationResult
-from skillpath.ports.llm import LLMPort
 
+from .analysis import AnalysisAgent
 from .common import dedupe, ensure_missing_fields
-from .generation import generate_model
-from .prompts import load_prompt
 
 
-class RecommendationAgent:
+class RecommendationAgent(AnalysisAgent[RecommendationContext, RecommendationResult]):
     name = "recommendation"
-
-    def __init__(self, llm: LLMPort) -> None:
-        self.llm = llm
-        self.system_prompt = load_prompt("recommendation.txt")
+    prompt_name = "recommendation.txt"
+    schema = RecommendationResult
 
     async def generate(self, context: RecommendationContext) -> RecommendationResult:
-        try:
-            result = await generate_model(
-                self.llm,
-                action="recommendation",
-                system_prompt=self.system_prompt,
-                context=context.model_dump(mode="json", by_alias=True),
-                schema=RecommendationResult,
-            )
-        except LLMError as exc:
-            return RecommendationResult(
-                status=Status.FAILED,
-                profile_version=context.profile_version,
-                conversation_id=context.conversation_id,
-                reason=str(exc),
-            )
+        return await self.assess(context)
 
-        result.profile_version = context.profile_version
-        result.conversation_id = context.conversation_id
+    def postprocess(
+        self, result: RecommendationResult, context: RecommendationContext
+    ) -> RecommendationResult:
         if result.status == Status.COMPLETED and not result.roadmap:
             result.status = Status.INCOMPLETE
             result.missing_fields = dedupe(

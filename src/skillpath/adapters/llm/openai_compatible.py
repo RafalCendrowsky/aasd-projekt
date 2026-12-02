@@ -1,14 +1,14 @@
 import asyncio
-import logging
 from dataclasses import dataclass
 from typing import Any
 
 import httpx
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
+from langchain_core.runnables import RunnableLambda
+from langchain_openai import ChatOpenAI
 
 from skillpath.domain.errors import LLMUnavailableError
 from skillpath.ports.llm import LLMRequest
-
-logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -20,7 +20,7 @@ class ProviderEntry:
 
 
 class OpenAICompatibleLLM:
-    """Ordered OpenAI-compatible chat completion fallback chain."""
+    """LangChain OpenAI-compatible chat model with an ordered fallback chain."""
 
     def __init__(
         self,
@@ -40,76 +40,90 @@ class OpenAICompatibleLLM:
         self._client = client or httpx.AsyncClient()
         self._owns_client = client is None
 
-    async def complete(self, request: LLMRequest) -> str:
-        errors: list[str] = []
-        for index, entry in enumerate(self.entries):
-            try:
-                async with self.semaphore:
-                    return await self._call(entry, request)
-            except Exception as exc:  # noqa: BLE001 - fallback on any provider error
-                errors.append(f"{entry.provider}/{entry.model}: {exc}")
-                logger.warning(
-                    "LLM attempt %s/%s failed for %s: %s",
-                    index + 1,
-                    len(self.entries),
-                    entry.model,
-                    exc,
-                )
-                if index + 1 < len(self.entries) and self.backoff_seconds > 0:
-                    await asyncio.sleep(self.backoff_seconds)
-        raise LLMUnavailableError(
-            "All configured LLM providers failed: " + "; ".join(errors)
-        )
-
-    async def _call(self, entry: ProviderEntry, request: LLMRequest) -> str:
-        url = entry.base_url.rstrip("/") + "/chat/completions"
-        payload = {
-            "model": entry.model,
-            "messages": [
-                {"role": "system", "content": request.system_prompt},
-                {"role": "user", "content": request.user_prompt},
-            ],
-            "temperature": request.temperature,
-            "max_tokens": request.max_tokens,
-        }
-        headers = {
-            "Authorization": f"Bearer {entry.api_key}",
-            "Content-Type": "application/json",
-        }
-        response = await self._client.post(
-            url,
-            json=payload,
-            headers=headers,
-            timeout=self.timeout_seconds,
-        )
-        if response.status_code >= 400:
-            raise LLMUnavailableError(
-                f"HTTP {response.status_code}: {response.text[:300]}"
+        models = [
+            ChatOpenAI(
+                model=entry.model,
+                base_url=entry.base_url,
+                api_key=entry.api_key,
+                timeout=timeout_seconds,
+                max_retries=0,
+                extra_body={"max_tokens": 2000},
+                http_async_client=self._client,
             )
-        data = response.json()
-        content = _extract_content(data)
-        if not content or not content.strip():
+            for entry in entries
+        ]
+        fallbacks = [_provider_call(model, backoff_seconds) for model in models[1:]]
+        primary = _provider_call(models[0], 0.0)
+        self._chain = primary.with_fallbacks(fallbacks) if fallbacks else primary
+
+    async def ainvoke(
+        self,
+        messages: list[BaseMessage],
+        *,
+        temperature: float | None = None,
+    ) -> AIMessage:
+        kwargs = {} if temperature is None else {"temperature": temperature}
+        async with self.semaphore:
+            try:
+                result = await self._chain.ainvoke(messages, **kwargs)
+            except Exception as exc:  # noqa: BLE001 - provider fallback boundary
+                raise LLMUnavailableError(
+                    "All configured LLM providers failed: " + str(exc)
+                ) from exc
+
+        if not isinstance(result, AIMessage):
+            raise LLMUnavailableError("Provider returned an unexpected response type")
+        if not _message_text(result).strip():
             raise LLMUnavailableError("Provider returned an empty completion")
-        return content
+        return result
+
+    async def complete(self, request: LLMRequest) -> str:
+        """Compatibility shim for older callers and fallback tests."""
+
+        messages = [
+            SystemMessage(content=request.system_prompt),
+            HumanMessage(
+                content=request.user_prompt,
+                additional_kwargs={"action": request.action},
+            ),
+        ]
+        response = await self.ainvoke(messages, temperature=request.temperature)
+        return _message_text(response)
 
     async def aclose(self) -> None:
         if self._owns_client:
             await self._client.aclose()
 
 
-def _extract_content(data: dict[str, Any]) -> str:
-    try:
-        content = data["choices"][0]["message"]["content"]
-    except (KeyError, IndexError, TypeError) as exc:
-        raise LLMUnavailableError("Malformed provider response") from exc
+def _provider_call(model: ChatOpenAI, delay: float) -> RunnableLambda:
+    async def invoke(
+        messages: list[BaseMessage],
+        config: Any = None,
+        **kwargs: Any,
+    ) -> AIMessage:
+        if delay > 0:
+            await asyncio.sleep(delay)
+        runnable = model.bind(**kwargs) if kwargs else model
+        result = await runnable.ainvoke(messages, config=config)
+        if not isinstance(result, AIMessage):
+            raise LLMUnavailableError("Provider returned an unexpected response type")
+        if not _message_text(result).strip():
+            raise LLMUnavailableError("Provider returned an empty completion")
+        return result
+
+    return RunnableLambda(invoke)
+
+
+def _message_text(message: AIMessage) -> str:
+    content = message.content
     if isinstance(content, str):
         return content
     if isinstance(content, list):
         parts: list[str] = []
         for part in content:
-            if isinstance(part, dict) and isinstance(part.get("text"), str):
-                parts.append(part["text"])
-            elif isinstance(part, str):
+            if isinstance(part, str):
                 parts.append(part)
+            elif isinstance(part, dict) and isinstance(part.get("text"), str):
+                parts.append(part["text"])
         return "".join(parts)
     return ""

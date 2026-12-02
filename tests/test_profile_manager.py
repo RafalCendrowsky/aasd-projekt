@@ -4,13 +4,8 @@ import pytest
 
 from skillpath.adapters.persistence.sqlite import SqliteStore
 from skillpath.agents.profile_manager import ProfileManager
-from skillpath.domain.enums import (
-    ProfileWriteMode,
-    ProfileWriteOutcome,
-    Status,
-    SupportFormat,
-)
-from skillpath.domain.errors import NotFoundError
+from skillpath.domain.enums import Status, SupportFormat
+from skillpath.domain.errors import NotFoundError, VersionConflictError
 from skillpath.domain.models import (
     CandidateDirection,
     CompetencyReport,
@@ -20,13 +15,7 @@ from skillpath.domain.models import (
     SkillAssessment,
     SkillGap,
 )
-from skillpath.domain.profile_messages import (
-    CreateProfileRequest,
-    LoadProfileRequest,
-    ProfileChanges,
-    ProfileDerivedState,
-    ProfileWriteRequest,
-)
+from skillpath.domain.profile_messages import ProfileChanges, ProfileDerivedState
 
 
 def build_manager():
@@ -48,17 +37,15 @@ def test_create_and_load_profile():
     manager, store = build_manager()
 
     async def scenario():
-        created = await manager.create_profile(
-            CreateProfileRequest(user_id="user-1", initial=initial_fields())
-        )
-        loaded = await manager.load_profile(LoadProfileRequest(user_id="user-1"))
+        created = await manager.create(user_id="user-1", initial=initial_fields())
+        loaded = await manager.load("user-1")
         return created, loaded
 
     created, loaded = asyncio.run(scenario())
     assert created.profile_version == 1
-    assert created.profile.user_id == "user-1"
-    assert loaded.profile.declared_skills[0].name == "Python"
-    assert loaded.profile.interests == ["artificial intelligence"]
+    assert created.user_id == "user-1"
+    assert loaded.declared_skills[0].name == "Python"
+    assert loaded.interests == ["artificial intelligence"]
     store.close()
 
 
@@ -66,9 +53,7 @@ def test_derived_write_sets_reports_without_version_bump():
     manager, store = build_manager()
 
     async def scenario():
-        await manager.create_profile(
-            CreateProfileRequest(user_id="user-1", initial=initial_fields())
-        )
+        await manager.create(user_id="user-1", initial=initial_fields())
         derived = ProfileDerivedState(
             interest_report=InterestReport(
                 status=Status.COMPLETED,
@@ -82,24 +67,15 @@ def test_derived_write_sets_reports_without_version_bump():
                 potential_gaps=[SkillGap(skill="Kotlin coroutines")],
             ),
         )
-        result = await manager.write_profile(
-            ProfileWriteRequest(
-                user_id="user-1",
-                expected_version=1,
-                mode=ProfileWriteMode.DERIVED,
-                derived_state=derived,
-            )
-        )
-        loaded = await manager.load_profile(LoadProfileRequest(user_id="user-1"))
-        return result, loaded
+        updated = await manager.update_derived("user-1", 1, derived)
+        loaded = await manager.load("user-1")
+        return updated, loaded
 
-    result, loaded = asyncio.run(scenario())
-    assert result.status == ProfileWriteOutcome.COMMITTED
-    assert result.changed is True
-    assert result.profile_version == 1
-    assert loaded.profile.reports.interest is not None
-    assert loaded.profile.potential_gaps[0].skill == "Kotlin coroutines"
-    assert loaded.profile.transferable_skills[0].name == "Python"
+    updated, loaded = asyncio.run(scenario())
+    assert updated.profile_version == 1
+    assert loaded.reports.interest is not None
+    assert loaded.potential_gaps[0].skill == "Kotlin coroutines"
+    assert loaded.transferable_skills[0].name == "Python"
     store.close()
 
 
@@ -107,55 +83,46 @@ def test_user_data_write_bumps_version_and_clears_derived_state():
     manager, store = build_manager()
 
     async def scenario():
-        await manager.create_profile(
-            CreateProfileRequest(user_id="user-1", initial=initial_fields())
-        )
-        await manager.write_profile(
-            ProfileWriteRequest(
-                user_id="user-1",
-                expected_version=1,
-                mode=ProfileWriteMode.DERIVED,
-                derived_state=ProfileDerivedState(
-                    interest_report=InterestReport(
-                        status=Status.COMPLETED,
-                        candidate_directions=[
-                            CandidateDirection(name="Backend", explanation="Fits.")
-                        ],
-                    ),
-                    competency_report=CompetencyReport(
-                        status=Status.COMPLETED,
-                        potential_gaps=[SkillGap(skill="Kotlin coroutines")],
-                    ),
+        await manager.create(user_id="user-1", initial=initial_fields())
+        await manager.update_derived(
+            "user-1",
+            1,
+            ProfileDerivedState(
+                interest_report=InterestReport(
+                    status=Status.COMPLETED,
+                    candidate_directions=[
+                        CandidateDirection(name="Backend", explanation="Fits.")
+                    ],
                 ),
-            )
-        )
-        result = await manager.write_profile(
-            ProfileWriteRequest(
-                user_id="user-1",
-                expected_version=1,
-                mode=ProfileWriteMode.USER_DATA,
-                changes=ProfileChanges(
-                    updates=ProfileUpdateFields(
-                        declared_skills=[Skill(name="Kotlin", level="basic")],
-                        interests=["concurrent systems"],
-                    )
+                competency_report=CompetencyReport(
+                    status=Status.COMPLETED,
+                    potential_gaps=[SkillGap(skill="Kotlin coroutines")],
                 ),
-            )
+            ),
         )
-        loaded = await manager.load_profile(LoadProfileRequest(user_id="user-1"))
-        return result, loaded
+        updated = await manager.update_user_data(
+            "user-1",
+            1,
+            ProfileChanges(
+                updates=ProfileUpdateFields(
+                    declared_skills=[Skill(name="Kotlin", level="basic")],
+                    interests=["concurrent systems"],
+                )
+            ),
+        )
+        loaded = await manager.load("user-1")
+        return updated, loaded
 
-    result, loaded = asyncio.run(scenario())
-    assert result.status == ProfileWriteOutcome.COMMITTED
-    assert result.profile_version == 2
-    assert loaded.profile.profile_version == 2
-    assert loaded.profile.reports.interest is None
-    assert loaded.profile.potential_gaps == []
-    assert {skill.name for skill in loaded.profile.declared_skills} == {
+    updated, loaded = asyncio.run(scenario())
+    assert updated.profile_version == 2
+    assert loaded.profile_version == 2
+    assert loaded.reports.interest is None
+    assert loaded.potential_gaps == []
+    assert {skill.name for skill in loaded.declared_skills} == {
         "Python",
         "Kotlin",
     }
-    assert loaded.profile.interests == [
+    assert loaded.interests == [
         "artificial intelligence",
         "concurrent systems",
     ]
@@ -166,24 +133,17 @@ def test_noop_user_data_write_does_not_bump_version():
     manager, store = build_manager()
 
     async def scenario():
-        await manager.create_profile(
-            CreateProfileRequest(user_id="user-1", initial=initial_fields())
-        )
-        return await manager.write_profile(
-            ProfileWriteRequest(
-                user_id="user-1",
-                expected_version=1,
-                mode=ProfileWriteMode.USER_DATA,
-                changes=ProfileChanges(
-                    updates=ProfileUpdateFields(interests=["artificial intelligence"])
-                ),
-            )
+        await manager.create(user_id="user-1", initial=initial_fields())
+        return await manager.update_user_data(
+            "user-1",
+            1,
+            ProfileChanges(
+                updates=ProfileUpdateFields(interests=["artificial intelligence"])
+            ),
         )
 
-    result = asyncio.run(scenario())
-    assert result.status == ProfileWriteOutcome.COMMITTED
-    assert result.changed is False
-    assert result.profile_version == 1
+    updated = asyncio.run(scenario())
+    assert updated.profile_version == 1
     store.close()
 
 
@@ -191,51 +151,35 @@ def test_stale_version_is_rejected_and_profile_is_unchanged():
     manager, store = build_manager()
 
     async def scenario():
-        await manager.create_profile(
-            CreateProfileRequest(user_id="user-1", initial=initial_fields())
-        )
-        result = await manager.write_profile(
-            ProfileWriteRequest(
-                user_id="user-1",
-                expected_version=99,
-                mode=ProfileWriteMode.USER_DATA,
-                changes=ProfileChanges(
-                    updates=ProfileUpdateFields(interests=["other"])
-                ),
+        await manager.create(user_id="user-1", initial=initial_fields())
+        with pytest.raises(VersionConflictError):
+            await manager.update_user_data(
+                "user-1",
+                99,
+                ProfileChanges(updates=ProfileUpdateFields(interests=["other"])),
             )
-        )
-        loaded = await manager.load_profile(LoadProfileRequest(user_id="user-1"))
-        return result, loaded
+        return await manager.load("user-1")
 
-    result, loaded = asyncio.run(scenario())
-    assert result.status == ProfileWriteOutcome.REJECTED
-    assert result.actual_version == 1
-    assert loaded.profile.profile_version == 1
-    assert loaded.profile.interests == ["artificial intelligence"]
+    loaded = asyncio.run(scenario())
+    assert loaded.profile_version == 1
+    assert loaded.interests == ["artificial intelligence"]
     store.close()
 
 
-def test_unknown_profile_is_rejected_or_not_found():
+def test_unknown_profile_is_not_found():
     manager, store = build_manager()
 
     async def scenario():
-        result = await manager.write_profile(
-            ProfileWriteRequest(
-                user_id="missing",
-                expected_version=1,
-                mode=ProfileWriteMode.USER_DATA,
-                changes=ProfileChanges(
-                    updates=ProfileUpdateFields(interests=["other"])
-                ),
-            )
-        )
         with pytest.raises(NotFoundError):
-            await manager.load_profile(LoadProfileRequest(user_id="missing"))
-        return result
+            await manager.update_user_data(
+                "missing",
+                1,
+                ProfileChanges(updates=ProfileUpdateFields(interests=["other"])),
+            )
+        with pytest.raises(NotFoundError):
+            await manager.load("missing")
 
-    result = asyncio.run(scenario())
-    assert result.status == ProfileWriteOutcome.REJECTED
-    assert result.actual_version is None
+    asyncio.run(scenario())
     store.close()
 
 
@@ -243,35 +187,27 @@ def test_direction_and_support_format_are_persisted_and_can_be_cleared():
     manager, store = build_manager()
 
     async def scenario():
-        await manager.create_profile(
-            CreateProfileRequest(user_id="user-1", initial=initial_fields())
+        await manager.create(user_id="user-1", initial=initial_fields())
+        set_profile = await manager.update_user_data(
+            "user-1",
+            1,
+            ProfileChanges(
+                selected_direction="Backend engineering",
+                selected_direction_rationale="Fits the profile.",
+                support_format=SupportFormat.ROADMAP,
+            ),
         )
-        set_result = await manager.write_profile(
-            ProfileWriteRequest(
-                user_id="user-1",
-                expected_version=1,
-                mode=ProfileWriteMode.USER_DATA,
-                changes=ProfileChanges(
-                    selected_direction="Backend engineering",
-                    selected_direction_rationale="Fits the profile.",
-                    support_format=SupportFormat.ROADMAP,
-                ),
-            )
+        clear_profile = await manager.update_user_data(
+            "user-1",
+            2,
+            ProfileChanges(clear_selected_direction=True),
         )
-        clear_result = await manager.write_profile(
-            ProfileWriteRequest(
-                user_id="user-1",
-                expected_version=2,
-                mode=ProfileWriteMode.USER_DATA,
-                changes=ProfileChanges(clear_selected_direction=True),
-            )
-        )
-        loaded = await manager.load_profile(LoadProfileRequest(user_id="user-1"))
-        return set_result, clear_result, loaded
+        loaded = await manager.load("user-1")
+        return set_profile, clear_profile, loaded
 
-    set_result, clear_result, loaded = asyncio.run(scenario())
-    assert set_result.profile_version == 2
-    assert clear_result.profile_version == 3
-    assert loaded.profile.selected_direction is None
-    assert loaded.profile.support_format == SupportFormat.ROADMAP
+    set_profile, clear_profile, loaded = asyncio.run(scenario())
+    assert set_profile.profile_version == 2
+    assert clear_profile.profile_version == 3
+    assert loaded.selected_direction is None
+    assert loaded.support_format == SupportFormat.ROADMAP
     store.close()

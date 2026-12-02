@@ -1,9 +1,13 @@
 from dataclasses import dataclass
 from typing import Protocol
 
+from langchain_core.messages import AIMessage, BaseMessage
+
 
 @dataclass(frozen=True)
 class LLMRequest:
+    """Compatibility request used by the legacy adapter shims and fake call log."""
+
     action: str
     system_prompt: str
     user_prompt: str
@@ -12,6 +16,11 @@ class LLMRequest:
 
 
 class LLMPort(Protocol):
-    async def complete(self, request: LLMRequest) -> str: ...
+    async def ainvoke(
+        self,
+        messages: list[BaseMessage],
+        *,
+        temperature: float | None = None,
+    ) -> AIMessage: ...
 
     async def aclose(self) -> None: ...
