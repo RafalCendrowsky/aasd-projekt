@@ -42,14 +42,12 @@ class AnalysisAgent(Generic[ContextT, ReportT]):
             return self.failure(context, exc)
 
         report.profile_version = context.profile_version
-        report.conversation_id = context.conversation_id
         return self.postprocess(report, context)
 
     def failure(self, context: ContextT, exc: LLMError) -> ReportT:
         return self.schema(
             status=Status.FAILED,
             profile_version=context.profile_version,
-            conversation_id=context.conversation_id,
             reason=str(exc),
         )
 

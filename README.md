@@ -28,7 +28,7 @@ prompts, API messages and documentation are in English.
 
 | Component | Responsibility | Main operation |
 |---|---|---|
-| `OrchestratorAgent` | Dialogue, intake, workflow state, profile lifecycle and result integration | Session turns, direction selection, support format |
+| `OrchestratorAgent` | Dialogue, intake, workflow state, profile lifecycle and result integration | Text-only session turns |
 | `ProfileManager` | Profile loading, validation, versioning and persistence | `load`, `update_user_data`, `update_derived` |
 | `InterestAgent` | Interests, motivations, preferences and candidate directions | `assess(InterestContext)` |
 | `CompetencyAgent` | Declared skills, transferable skills and gaps | `assess(CompetencyContext)` |
@@ -70,11 +70,10 @@ Domain statuses:
 | `INCOMPLETE` | More user data is required; the service asks targeted questions |
 | `FAILED` | A technical or validation failure occurred; the user can retry |
 
-Profile writes use optimistic concurrency. A write must include the expected
-`profileVersion`; a stale version returns `409 Conflict`. A recommendation is only
-accepted when its `profileVersion` equals the current profile version. If the profile
-changes outside a session, the next session interaction resets the analyses and
-rebuilds results.
+Profiles are created without user data. Profile details, development directions and
+support formats are extracted from users' conversational messages; the public API does
+not provide profile mutation or structured choice endpoints. A recommendation is only
+accepted when its `profileVersion` equals the current profile version.
 
 ## Project layout
 
@@ -158,18 +157,20 @@ Interactive API documentation is available at `http://127.0.0.1:8000/docs`.
 | Method | Path | Purpose |
 |---|---|---|
 | `GET` | `/health` | Health and active LLM provider |
-| `POST` | `/users` | Create a profile |
+| `POST` | `/users` | Create an empty profile; accepts only optional `userId` |
 | `GET` | `/users/{userId}/profile` | Read a profile |
-| `PUT` | `/users/{userId}/profile` | Update a profile with `expectedVersion` |
 | `POST` | `/users/{userId}/sessions` | Create a workflow session |
+| `GET` | `/users/{userId}/sessions` | List a user's sessions in creation order |
 | `GET` | `/sessions/{sessionId}` | Read session state and artifacts |
+| `DELETE` | `/sessions/{sessionId}` | Delete a session and its reports |
 | `GET` | `/sessions/{sessionId}/reports` | Read the agent audit trail |
-| `POST` | `/sessions/{sessionId}/messages` | Send a conversational turn |
-| `POST` | `/sessions/{sessionId}/direction` | Confirm or change the direction |
-| `POST` | `/sessions/{sessionId}/support-format` | Set the preferred support format |
+| `POST` | `/sessions/{sessionId}/message` | Send a text-only conversational turn |
 | `POST` | `/analyses/interests` | Call `InterestAgent` directly |
 | `POST` | `/analyses/competencies` | Call `CompetencyAgent` directly |
 | `POST` | `/recommendations` | Call `RecommendationAgent` directly |
+
+The session list returns current session states in creation order, or an empty array
+when the user has no sessions. An unknown user returns `404`.
 
 Direct analysis endpoints are stateless: they validate the supplied context and return
 a report without writing to the profile. They are useful for testing and future
@@ -177,7 +178,10 @@ integrations.
 
 Session turn responses include `conversationId`, the current `stage`, a turn `status`,
 the assistant `reply`, pending questions, reports and (when available) the
-recommendation. Error mapping:
+recommendation. The configured AI interprets each message with recent conversation
+context and generates the reply from the resulting workflow state. If reply generation
+fails, a deterministic fallback is returned; the offline fake provider is deterministic.
+Error mapping:
 
 | Status | Meaning |
 |---|---|
@@ -188,74 +192,61 @@ recommendation. Error mapping:
 
 ### Example flow
 
-Create a profile:
+Create an empty profile:
 
 ```bash
 curl -X POST http://127.0.0.1:8000/users \
   -H "Content-Type: application/json" \
-  -d '{
-    "userId": "user-1",
-    "workExperience": {
-      "industry": "IT",
-      "roles": ["Java Developer"],
-      "description": "Builds Spring Boot services."
-    },
-    "declaredSkills": [
-      {"name": "Java", "level": "advanced"},
-      {"name": "Spring Boot", "level": "advanced"},
-      {"name": "SQL", "level": "intermediate"}
-    ],
-    "interests": ["concurrent systems", "artificial intelligence"],
-    "motivations": ["deeper technical work"],
-    "targetCompetencies": ["Kotlin coroutines", "structured concurrency"]
-  }'
+  -d '{"userId": "user-1"}'
 ```
 
-Create a session:
+Create a session (the body is optional):
 
 ```bash
 curl -X POST http://127.0.0.1:8000/users/user-1/sessions
 ```
 
+You can optionally send `{"goalKnown": true}` if you know your direction or
+`{"goalKnown": false}` if you want to explore, even if a saved direction exists.
+
 Start a discovery flow:
 
 ```bash
-curl -X POST http://127.0.0.1:8000/sessions/SESSION_ID/messages \
+curl -X POST http://127.0.0.1:8000/sessions/SESSION_ID/message \
   -H "Content-Type: application/json" \
-  -d '{"message": "I am not sure which direction fits me.", "goalKnown": false}'
+  -d '{"message": "I am an experienced Java developer interested in concurrent systems, but I am not sure which direction fits me."}'
 ```
 
+Once a direction is selected, the assistant may ask a brief question about what you
+can do independently at your stated level, but only for a skill needed in that role.
+This is a conversational clarification, not a quiz or verification. Answer briefly
+or say "skip"; an unclear answer gets at most one follow-up. Skills irrelevant to the
+current role remain in the profile and can be considered for a later direction.
 The response includes `candidateDirections`, reports, `stage` and `pendingQuestions`.
-Select a direction:
+Select a direction through another natural-language reply:
 
 ```bash
-curl -X POST http://127.0.0.1:8000/sessions/SESSION_ID/direction \
+curl -X POST http://127.0.0.1:8000/sessions/SESSION_ID/message \
   -H "Content-Type: application/json" \
-  -d '{"direction": "Backend engineering"}'
+  -d '{"message": "I choose Backend engineering."}'
 ```
 
-Choose a support format:
+After the direction is confirmed, the assistant asks how you prefer to learn and can
+ask a follow-up if the preference is unclear. For example, practical project-based
+learning can lead to a milestone-oriented roadmap, while a preference for reading at
+your own pace can lead to a curated material list; clients do not need to send internal
+format enum values. You can skip this choice; after repeated unclear answers the
+assistant also uses a roadmap as a stated, changeable default. The final response has
+`stage: "COMPLETED"` and a
+`recommendation` containing the ordered roadmap, rationale and unverified optional
+sources.
+
+A user who already knows the target can give their goal and preference in one message:
 
 ```bash
-curl -X POST http://127.0.0.1:8000/sessions/SESSION_ID/support-format \
+curl -X POST http://127.0.0.1:8000/sessions/SESSION_ID/message \
   -H "Content-Type: application/json" \
-  -d '{"supportFormat": "ROADMAP"}'
-```
-
-The final response has `stage: "COMPLETED"` and a `recommendation` containing the
-ordered roadmap, rationale and unverified optional sources.
-
-A user who already knows the target can complete the flow in one turn:
-
-```bash
-curl -X POST http://127.0.0.1:8000/sessions/SESSION_ID/messages \
-  -H "Content-Type: application/json" \
-  -d '{
-    "message": "I already know my target.",
-    "goalKnown": true,
-    "targetDirection": "Backend engineering",
-    "supportFormat": "STUDY_PLAN"
-  }'
+  -d '{"message": "I have advanced Java skills and want to become a Backend engineer. Please create a study plan."}'
 ```
 
 ## LLM routing

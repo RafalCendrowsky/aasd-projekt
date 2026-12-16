@@ -23,7 +23,6 @@ def interest_context() -> InterestContext:
         user_id="user-1",
         session_id="session-1",
         profile_version=3,
-        conversation_id="conv-1",
         interests=["artificial intelligence"],
         motivations=["learning"],
         preferred_tasks=["building systems"],
@@ -35,7 +34,6 @@ def competency_context(*, include_gaps: bool, target: str | None = None):
         user_id="user-1",
         session_id="session-1",
         profile_version=3,
-        conversation_id="conv-1",
         work_experience=WorkExperience(
             industry="IT", roles=["Developer"], description="Builds services."
         ),
@@ -49,7 +47,6 @@ def test_interest_agent_returns_report_with_context_version():
     report = run(InterestAgent(FakeLLM()).assess(interest_context()))
     assert report.status == Status.COMPLETED
     assert report.profile_version == 3
-    assert report.conversation_id == "conv-1"
     assert len(report.candidate_directions) >= 2
 
 
@@ -117,7 +114,6 @@ def test_recommendation_agent_builds_roadmap():
         user_id="user-1",
         session_id="session-1",
         profile_version=3,
-        conversation_id="conv-1",
         selected_direction="Backend engineering",
         competency_report=competency,
         support_format=SupportFormat.ROADMAP,

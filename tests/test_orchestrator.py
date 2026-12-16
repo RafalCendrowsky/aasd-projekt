@@ -37,6 +37,173 @@ def build_orchestrator(llm=None):
     return orchestrator, store, llm
 
 
+def test_ai_reply_is_returned_and_persisted():
+    llm = FakeLLM(responses={"reply": {"reply": "What would you like to explore?"}})
+    orchestrator, store, _ = build_orchestrator(llm)
+    asyncio.run(orchestrator.create_user(user_id="user-1"))
+    session = asyncio.run(orchestrator.create_session("user-1"))
+
+    result = asyncio.run(
+        orchestrator.handle_message(session.session_id, MessageCommand(message="Hello"))
+    )
+
+    assert result.reply == "What would you like to explore?"
+    assert (
+        store.get_session(session.session_id).conversation[-1].content == result.reply
+    )
+    assert any(call.action == "reply" for call in llm.calls)
+    store.close()
+
+
+def test_ai_reply_receives_completed_workflow_state():
+    llm = FakeLLM(responses={"reply": {"reply": "Here is your personal plan."}})
+    orchestrator, store, _ = build_orchestrator(llm)
+    asyncio.run(orchestrator.create_user(user_id="user-1", initial=profile_fields()))
+    session = asyncio.run(orchestrator.create_session("user-1"))
+
+    result = asyncio.run(
+        orchestrator.handle_message(
+            session.session_id,
+            MessageCommand(
+                message="I'd like a roadmap for Backend engineering.",
+                goal_known=True,
+                target_direction="Backend engineering",
+                support_format=SupportFormat.ROADMAP,
+            ),
+        )
+    )
+    assert result.stage == WorkflowStage.AWAITING_COMPETENCY_CHECK
+    result = asyncio.run(
+        orchestrator.handle_message(session.session_id, MessageCommand(message="skip"))
+    )
+
+    reply_call = next(call for call in llm.calls if call.action == "reply")
+    context = json.loads(reply_call.user_prompt.split("CONTEXT:\n", 1)[1])
+    assert result.stage == WorkflowStage.COMPLETED
+    assert result.reply == "Here is your personal plan."
+    assert context["stage"] == "COMPLETED"
+    assert context["selectedDirection"] == "Backend engineering"
+    assert context["recommendation"]["roadmap"]
+    assert (
+        store.get_session(session.session_id).conversation[-1].content == result.reply
+    )
+    store.close()
+
+
+def test_invalid_reply_is_repaired():
+    llm = FakeLLM(
+        responses={"reply": {"reply": "  "}, "reply.repair": {"reply": "Try this."}}
+    )
+    orchestrator, store, _ = build_orchestrator(llm)
+    asyncio.run(orchestrator.create_user(user_id="user-1"))
+    session = asyncio.run(orchestrator.create_session("user-1"))
+
+    result = asyncio.run(
+        orchestrator.handle_message(session.session_id, MessageCommand(message="Hello"))
+    )
+
+    assert result.reply == "Try this."
+    assert any(call.action == "reply.repair" for call in llm.calls)
+    store.close()
+
+
+def test_reply_generation_failure_uses_safe_fallback():
+    llm = FakeLLM(fail_actions={"reply"})
+    orchestrator, store, _ = build_orchestrator(llm)
+    asyncio.run(orchestrator.create_user(user_id="user-1"))
+    session = asyncio.run(orchestrator.create_session("user-1"))
+
+    result = asyncio.run(
+        orchestrator.handle_message(session.session_id, MessageCommand(message="Hello"))
+    )
+
+    assert result.reply
+    assert "Fake failure" not in result.reply
+    assert (
+        store.get_session(session.session_id).conversation[-1].content == result.reply
+    )
+    store.close()
+
+
+def test_intake_receives_previous_turns_and_pending_questions():
+    llm = FakeLLM()
+    orchestrator, store, _ = build_orchestrator(llm)
+    asyncio.run(orchestrator.create_user(user_id="user-1"))
+    session = asyncio.run(orchestrator.create_session("user-1"))
+    first = asyncio.run(
+        orchestrator.handle_message(session.session_id, MessageCommand(message="Hello"))
+    )
+
+    asyncio.run(
+        orchestrator.handle_message(
+            session.session_id, MessageCommand(message="I want to explore")
+        )
+    )
+
+    calls = [call for call in llm.calls if call.action == "intake"]
+    context = json.loads(calls[-1].user_prompt.split("CONTEXT:\n", 1)[1])
+    assert context["pendingQuestions"] == first.pending_questions
+    assert {"role": "assistant", "content": first.reply} in context["recentTurns"]
+    store.close()
+
+
+def test_failed_intake_does_not_advance_the_workflow():
+    llm = FakeLLM(fail_actions={"intake"})
+    orchestrator, store, _ = build_orchestrator(llm)
+    asyncio.run(orchestrator.create_user(user_id="user-1"))
+    session = asyncio.run(orchestrator.create_session("user-1"))
+
+    result = asyncio.run(
+        orchestrator.handle_message(
+            session.session_id, MessageCommand(message="I want to explore")
+        )
+    )
+
+    assert result.stage == WorkflowStage.FAILED
+    assert "Fake failure" not in result.reply
+    assert store.get_session(session.session_id).goal_known is None
+    store.close()
+
+
+def test_uncertain_intake_asks_for_clarification_without_advancing():
+    llm = FakeLLM()
+    orchestrator, store, _ = build_orchestrator(llm)
+    asyncio.run(orchestrator.create_user(user_id="user-1", initial=profile_fields()))
+    session = asyncio.run(orchestrator.create_session("user-1"))
+    completed = asyncio.run(
+        orchestrator.handle_message(
+            session.session_id,
+            MessageCommand(
+                message="I'd like a roadmap for Backend engineering.",
+                goal_known=True,
+                target_direction="Backend engineering",
+                support_format=SupportFormat.ROADMAP,
+            ),
+        )
+    )
+    assert completed.stage == WorkflowStage.AWAITING_COMPETENCY_CHECK
+    completed = asyncio.run(
+        orchestrator.handle_message(session.session_id, MessageCommand(message="skip"))
+    )
+    assert completed.stage == WorkflowStage.COMPLETED
+    llm.responses["intake"] = {"goalKnown": False, "confidence": 0.1}
+
+    result = asyncio.run(
+        orchestrator.handle_message(
+            session.session_id, MessageCommand(message="Maybe explore?")
+        )
+    )
+
+    assert result.stage == WorkflowStage.AWAITING_CLARIFICATION
+    assert result.pending_questions
+    assert (
+        store.get_session(session.session_id).selected_direction
+        == "Backend engineering"
+    )
+    assert not any(call.action == "interest" for call in llm.calls)
+    store.close()
+
+
 class RecordingProfileManager:
     def __init__(self, inner: ProfileManager) -> None:
         self.inner = inner
@@ -152,6 +319,10 @@ def test_orchestrator_uses_profile_manager_requests():
             ),
         )
     )
+    assert result.stage == WorkflowStage.AWAITING_COMPETENCY_CHECK
+    result = asyncio.run(
+        orchestrator.handle_message(session.session_id, MessageCommand(message="skip"))
+    )
 
     assert result.stage == WorkflowStage.COMPLETED
     assert "create" in recorder.calls
@@ -168,13 +339,17 @@ def test_discovery_runs_interest_and_competency_concurrently():
     async def handler(request):
         nonlocal active, max_active
         base = request.action.split(".")[0]
+        if base == "reply":
+            return json.dumps({"reply": "Please choose a direction."})
+        if base == "competency_check_question":
+            return json.dumps({"question": "How have you used Python?"})
         active += 1
         max_active = max(max_active, active)
         await asyncio.sleep(0.02)
         active -= 1
         return json.dumps(PAYLOADS[base])
 
-    orchestrator, store, _ = build_orchestrator(FakeLLM(handler=handler))
+    orchestrator, store, llm = build_orchestrator(FakeLLM(handler=handler))
     asyncio.run(orchestrator.create_user(user_id="user-1", initial=profile_fields()))
     session = asyncio.run(orchestrator.create_session("user-1"))
 
@@ -188,6 +363,7 @@ def test_discovery_runs_interest_and_competency_concurrently():
     assert max_active == 2
     assert result.interest_report is not None
     assert result.competency_report is not None
+    assert not any(call.action.startswith("competency_check_") for call in llm.calls)
     store.close()
 
 
@@ -206,6 +382,10 @@ def test_known_target_skips_interest_analysis_and_completes():
                 support_format=SupportFormat.ROADMAP,
             ),
         )
+    )
+    assert result.stage == WorkflowStage.AWAITING_COMPETENCY_CHECK
+    result = asyncio.run(
+        orchestrator.handle_message(session.session_id, MessageCommand(message="skip"))
     )
     assert result.stage == WorkflowStage.COMPLETED
     assert result.recommendation is not None
@@ -255,7 +435,7 @@ def test_incomplete_analysis_resumes_after_profile_update():
 
 
 def test_direction_selection_requires_format_then_creates_plan():
-    orchestrator, store, _ = build_orchestrator()
+    orchestrator, store, llm = build_orchestrator()
     asyncio.run(orchestrator.create_user(user_id="user-1", initial=profile_fields()))
     session = asyncio.run(orchestrator.create_session("user-1"))
 
@@ -266,10 +446,18 @@ def test_direction_selection_requires_format_then_creates_plan():
         )
     )
     assert discovery.stage == WorkflowStage.AWAITING_DIRECTION
+    assert not any(call.action.startswith("competency_check_") for call in llm.calls)
 
     direction = asyncio.run(
         orchestrator.select_direction(session.session_id, "Backend engineering")
     )
+    assert direction.stage == WorkflowStage.AWAITING_CLARIFICATION
+    assert "Advanced Backend engineering practices" in direction.reply
+    assert "what level" in direction.reply
+    direction = asyncio.run(orchestrator.handle_message(
+        session.session_id,
+        MessageCommand(message="I have used Python at an advanced level."),
+    ))
     assert direction.stage == WorkflowStage.AWAITING_FORMAT
 
     completed = asyncio.run(
@@ -290,7 +478,7 @@ def test_explicit_exploration_resets_confirmed_direction():
     asyncio.run(orchestrator.create_user(user_id="user-1", initial=profile_fields()))
     session = asyncio.run(orchestrator.create_session("user-1"))
 
-    asyncio.run(
+    initial = asyncio.run(
         orchestrator.handle_message(
             session.session_id,
             MessageCommand(
@@ -300,6 +488,10 @@ def test_explicit_exploration_resets_confirmed_direction():
                 support_format=SupportFormat.ROADMAP,
             ),
         )
+    )
+    assert initial.stage == WorkflowStage.AWAITING_COMPETENCY_CHECK
+    asyncio.run(
+        orchestrator.handle_message(session.session_id, MessageCommand(message="skip"))
     )
     reset = asyncio.run(
         orchestrator.handle_message(
@@ -329,11 +521,11 @@ def test_profile_update_rejects_stale_version():
 
 
 def test_external_profile_update_invalidates_and_rebuilds_recommendation():
-    orchestrator, store, _ = build_orchestrator()
+    orchestrator, store, llm = build_orchestrator()
     asyncio.run(orchestrator.create_user(user_id="user-1", initial=profile_fields()))
     session = asyncio.run(orchestrator.create_session("user-1"))
 
-    asyncio.run(
+    initial = asyncio.run(
         orchestrator.handle_message(
             session.session_id,
             MessageCommand(
@@ -344,9 +536,14 @@ def test_external_profile_update_invalidates_and_rebuilds_recommendation():
             ),
         )
     )
+    assert initial.stage == WorkflowStage.AWAITING_COMPETENCY_CHECK
+    asyncio.run(
+        orchestrator.handle_message(session.session_id, MessageCommand(message="skip"))
+    )
     completed = orchestrator.get_session(session.session_id)
     assert completed.stage == WorkflowStage.COMPLETED
     assert completed.recommendation is not None
+    question_count = sum(call.action == "competency_check_question" for call in llm.calls)
 
     profile = asyncio.run(orchestrator.get_profile("user-1"))
     updated = asyncio.run(
@@ -367,4 +564,5 @@ def test_external_profile_update_invalidates_and_rebuilds_recommendation():
     assert refreshed.stage == WorkflowStage.COMPLETED
     assert refreshed.recommendation is not None
     assert refreshed.recommendation.profile_version == updated.profile_version
+    assert sum(call.action == "competency_check_question" for call in llm.calls) == question_count
     store.close()

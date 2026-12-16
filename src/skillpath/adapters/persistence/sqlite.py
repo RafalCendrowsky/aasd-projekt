@@ -50,9 +50,11 @@ class SqliteStore:
                 CREATE INDEX IF NOT EXISTS idx_sessions_user
                     ON sessions(user_id);
 
+                CREATE INDEX IF NOT EXISTS idx_sessions_user_created
+                    ON sessions(user_id, created_at);
+
                 CREATE TABLE IF NOT EXISTS reports (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    conversation_id TEXT NOT NULL,
                     user_id TEXT NOT NULL,
                     session_id TEXT,
                     agent TEXT NOT NULL,
@@ -66,6 +68,36 @@ class SqliteStore:
                     ON reports(session_id);
                 """
             )
+            columns = {
+                row["name"] for row in self._conn.execute("PRAGMA table_info(reports)")
+            }
+            if "conversation_id" in columns:
+                self._conn.execute(
+                    """CREATE TABLE reports_without_conversation_id (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        user_id TEXT NOT NULL,
+                        session_id TEXT,
+                        agent TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        profile_version INTEGER NOT NULL,
+                        payload TEXT NOT NULL,
+                        created_at TEXT NOT NULL
+                    )"""
+                )
+                self._conn.execute(
+                    """INSERT INTO reports_without_conversation_id
+                        (id, user_id, session_id, agent, status, profile_version,
+                         payload, created_at)
+                        SELECT id, user_id, session_id, agent, status, profile_version,
+                               payload, created_at FROM reports"""
+                )
+                self._conn.execute("DROP TABLE reports")
+                self._conn.execute(
+                    "ALTER TABLE reports_without_conversation_id RENAME TO reports"
+                )
+                self._conn.execute(
+                    "CREATE INDEX idx_reports_session ON reports(session_id)"
+                )
 
     # Profiles -----------------------------------------------------------------
     def create_profile(self, profile: UserProfile) -> UserProfile:
@@ -183,6 +215,18 @@ class SqliteStore:
             return None
         return SessionState.model_validate(json.loads(row["state"]))
 
+    def list_sessions(self, user_id: str) -> list[SessionState]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT state FROM sessions
+                 WHERE user_id = ?
+                 ORDER BY created_at, rowid
+                """,
+                (user_id,),
+            ).fetchall()
+        return [SessionState.model_validate(json.loads(row["state"])) for row in rows]
+
     def save_session(self, session: SessionState) -> SessionState:
         updated = session.model_copy(update={"updated_at": utc_now()})
         document = updated.model_dump(mode="json", by_alias=False)
@@ -205,6 +249,17 @@ class SqliteStore:
                 raise NotFoundError(f"Session {updated.session_id} not found")
         return updated
 
+    def delete_session(self, session_id: str) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "DELETE FROM reports WHERE session_id = ?", (session_id,)
+            )
+            cursor = self._conn.execute(
+                "DELETE FROM sessions WHERE session_id = ?", (session_id,)
+            )
+            if cursor.rowcount != 1:
+                raise NotFoundError(f"Session {session_id} not found")
+
     # Reports ------------------------------------------------------------------
     def add_report(self, record: AuditRecord) -> None:
         payload = record.model_dump(mode="json", by_alias=False)
@@ -212,12 +267,11 @@ class SqliteStore:
             self._conn.execute(
                 """
                 INSERT INTO reports
-                    (conversation_id, user_id, session_id, agent, status,
+                    (user_id, session_id, agent, status,
                      profile_version, payload, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    record.conversation_id,
                     record.user_id,
                     record.session_id,
                     record.agent,

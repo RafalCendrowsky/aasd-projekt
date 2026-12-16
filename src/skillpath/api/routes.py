@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, Request, status
+from fastapi import APIRouter, Depends, Request, Response, status
 
 from skillpath.agents.competency import CompetencyAgent
 from skillpath.agents.interest import InterestAgent
@@ -11,7 +11,6 @@ from skillpath.domain.models import (
     CompetencyReport,
     InterestContext,
     InterestReport,
-    ProfileUpdateFields,
     RecommendationContext,
     RecommendationResult,
     SessionState,
@@ -20,12 +19,10 @@ from skillpath.domain.models import (
 )
 
 from .schemas import (
+    CreateSessionRequest,
     CreateUserRequest,
-    DirectionRequest,
     HealthResponse,
     MessageRequest,
-    SupportFormatRequest,
-    UpdateProfileRequest,
 )
 
 router = APIRouter()
@@ -66,13 +63,7 @@ async def create_user(
     payload: CreateUserRequest,
     orchestrator: OrchestratorAgent = Depends(get_orchestrator),
 ) -> UserProfile:
-    initial = ProfileUpdateFields(
-        **payload.model_dump(exclude={"user_id"}, by_alias=False)
-    )
-    return await orchestrator.create_user(
-        user_id=payload.user_id,
-        initial=initial,
-    )
+    return await orchestrator.create_user(user_id=payload.user_id)
 
 
 @router.get("/users/{user_id}/profile", response_model=UserProfile)
@@ -83,22 +74,6 @@ async def get_profile(
     return await orchestrator.get_profile(user_id)
 
 
-@router.put("/users/{user_id}/profile", response_model=UserProfile)
-async def update_profile(
-    user_id: str,
-    payload: UpdateProfileRequest,
-    orchestrator: OrchestratorAgent = Depends(get_orchestrator),
-) -> UserProfile:
-    updates = ProfileUpdateFields(
-        **payload.model_dump(exclude={"expected_version"}, by_alias=False)
-    )
-    return await orchestrator.update_profile(
-        user_id,
-        updates,
-        expected_version=payload.expected_version,
-    )
-
-
 @router.post(
     "/users/{user_id}/sessions",
     response_model=SessionState,
@@ -106,9 +81,20 @@ async def update_profile(
 )
 async def create_session(
     user_id: str,
+    payload: CreateSessionRequest | None = None,
     orchestrator: OrchestratorAgent = Depends(get_orchestrator),
 ) -> SessionState:
-    return await orchestrator.create_session(user_id)
+    return await orchestrator.create_session(
+        user_id, goal_known=payload.goal_known if payload else None
+    )
+
+
+@router.get("/users/{user_id}/sessions", response_model=list[SessionState])
+async def list_user_sessions(
+    user_id: str,
+    orchestrator: OrchestratorAgent = Depends(get_orchestrator),
+) -> list[SessionState]:
+    return await orchestrator.list_user_sessions(user_id)
 
 
 @router.get("/sessions/{session_id}", response_model=SessionState)
@@ -117,6 +103,12 @@ def get_session(
     orchestrator: OrchestratorAgent = Depends(get_orchestrator),
 ) -> SessionState:
     return orchestrator.get_session(session_id)
+
+
+@router.delete("/sessions/{session_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_session(session_id: str, request: Request) -> Response:
+    request.app.state.store.delete_session(session_id)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.get("/sessions/{session_id}/reports", response_model=list[AuditRecord])
@@ -129,47 +121,14 @@ def list_reports(
     return request.app.state.store.list_reports(session_id)
 
 
-@router.post("/sessions/{session_id}/messages", response_model=TurnResult)
+@router.post("/sessions/{session_id}/message", response_model=TurnResult)
 async def send_message(
     session_id: str,
     payload: MessageRequest,
     orchestrator: OrchestratorAgent = Depends(get_orchestrator),
 ) -> TurnResult:
-    command = MessageCommand(
-        message=payload.message,
-        goal_known=payload.goal_known,
-        target_direction=payload.target_direction,
-        selected_direction=payload.selected_direction,
-        support_format=payload.support_format,
-        profile_updates=payload.profile_updates,
-    )
+    command = MessageCommand(message=payload.message)
     return await orchestrator.handle_message(session_id, command)
-
-
-@router.post("/sessions/{session_id}/direction", response_model=TurnResult)
-async def select_direction(
-    session_id: str,
-    payload: DirectionRequest,
-    orchestrator: OrchestratorAgent = Depends(get_orchestrator),
-) -> TurnResult:
-    return await orchestrator.select_direction(
-        session_id,
-        payload.direction,
-        expected_profile_version=payload.expected_profile_version,
-    )
-
-
-@router.post("/sessions/{session_id}/support-format", response_model=TurnResult)
-async def set_support_format(
-    session_id: str,
-    payload: SupportFormatRequest,
-    orchestrator: OrchestratorAgent = Depends(get_orchestrator),
-) -> TurnResult:
-    return await orchestrator.set_support_format(
-        session_id,
-        payload.support_format,
-        expected_profile_version=payload.expected_profile_version,
-    )
 
 
 @router.post("/analyses/interests", response_model=InterestReport)

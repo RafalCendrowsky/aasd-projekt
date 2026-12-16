@@ -79,7 +79,6 @@ class InterestReport(ApiModel):
     explanations: list[str] = Field(default_factory=list)
     missing_fields: list[str] = Field(default_factory=list)
     profile_version: int = 0
-    conversation_id: str | None = None
     reason: str | None = None
 
 
@@ -91,7 +90,6 @@ class CompetencyReport(ApiModel):
     evidence_level: EvidenceLevel = EvidenceLevel.SELF_DECLARED
     missing_fields: list[str] = Field(default_factory=list)
     profile_version: int = 0
-    conversation_id: str | None = None
     reason: str | None = None
 
 
@@ -101,7 +99,6 @@ class RecommendationResult(ApiModel):
     rationale: str = ""
     missing_fields: list[str] = Field(default_factory=list)
     profile_version: int = 0
-    conversation_id: str | None = None
     sources: list[LearningSource] = Field(default_factory=list)
     reason: str | None = None
 
@@ -176,7 +173,7 @@ class IntakeExtraction(ApiModel):
         session: "SessionState",
         changes: "ProfileChanges",
     ) -> None:
-        if self.goal_known is not None and not session.selected_direction:
+        if self.goal_known is not None:
             session.goal_known = self.goal_known
             if self.goal_known is False:
                 session.target_direction = None
@@ -252,7 +249,6 @@ class InterestContext(ApiModel):
     user_id: str
     session_id: str
     profile_version: int
-    conversation_id: str
     interests: list[str] = Field(default_factory=list)
     motivations: list[str] = Field(default_factory=list)
     preferred_tasks: list[str] = Field(default_factory=list)
@@ -265,7 +261,6 @@ class CompetencyContext(ApiModel):
     user_id: str
     session_id: str
     profile_version: int
-    conversation_id: str
     work_experience: WorkExperience = Field(default_factory=WorkExperience)
     declared_skills: list[Skill] = Field(default_factory=list)
     target_competencies: list[str] = Field(default_factory=list)
@@ -277,7 +272,6 @@ class RecommendationContext(ApiModel):
     user_id: str
     session_id: str
     profile_version: int
-    conversation_id: str
     selected_direction: str
     competency_report: CompetencyReport
     interest_report: InterestReport | None = None
@@ -290,7 +284,6 @@ class RecommendationContext(ApiModel):
 
 class TurnResult(ApiModel):
     session_id: str
-    conversation_id: str
     stage: WorkflowStage
     status: Status
     reply: str
@@ -309,11 +302,12 @@ class TurnResult(ApiModel):
         cls,
         session: SessionState,
         reply: str,
-        conversation_id: str,
     ) -> "TurnResult":
         if session.stage == WorkflowStage.FAILED:
             status = Status.FAILED
-        elif session.stage == WorkflowStage.AWAITING_CLARIFICATION:
+        elif session.stage in {
+            WorkflowStage.AWAITING_CLARIFICATION,
+        }:
             status = Status.INCOMPLETE
         else:
             status = Status.COMPLETED
@@ -324,7 +318,6 @@ class TurnResult(ApiModel):
         )
         return cls(
             session_id=session.session_id,
-            conversation_id=conversation_id,
             stage=session.stage,
             status=status,
             reply=reply,
@@ -341,7 +334,6 @@ class TurnResult(ApiModel):
 
 
 class AuditRecord(ApiModel):
-    conversation_id: str
     user_id: str
     session_id: str | None = None
     agent: str
@@ -355,14 +347,12 @@ class AuditRecord(ApiModel):
         cls,
         *,
         session: "SessionState",
-        conversation_id: str,
         agent: str,
         status: Status,
         profile_version: int,
         report: Any,
     ) -> "AuditRecord":
         return cls(
-            conversation_id=conversation_id,
             user_id=session.user_id,
             session_id=session.session_id,
             agent=agent,

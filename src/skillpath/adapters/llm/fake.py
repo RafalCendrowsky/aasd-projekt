@@ -21,6 +21,7 @@ ACTION_MARKERS = {
     "interest analyst": "interest",
     "competency analyst": "competency",
     "recommendation planner": "recommendation",
+    "conversational assistant": "reply",
 }
 
 
@@ -114,6 +115,10 @@ class FakeLLM(BaseChatModel):
             return json.dumps(_default_recommendation(context))
         if action == "intake":
             return json.dumps(_default_intake(context))
+        if action == "reply":
+            return json.dumps(
+                {"reply": context.get("fallbackReply", "Please continue.")}
+            )
         return json.dumps({"status": "COMPLETED"})
 
 
@@ -403,7 +408,7 @@ def _default_recommendation(context: dict[str, Any]) -> dict[str, Any]:
         "rationale": (
             f"The plan supports the confirmed direction '{direction}', builds on "
             "existing strengths and addresses the identified gaps first. The requested "
-            f"support format is {support_format.lower()}."
+            f"support format is {support_format.lower().replace('_', ' ')}."
         ),
         "missingFields": [],
         "sources": [
@@ -428,18 +433,160 @@ def _default_intake(context: dict[str, Any]) -> dict[str, Any]:
         "confidence": 0.9,
     }
 
-    if "explore" in lowered or "not sure" in lowered or "find possible" in lowered:
+    profile_updates: dict[str, Any] = {}
+    skills = []
+    skill_names = {
+        "python": "Python",
+        "sql": "SQL",
+        "java": "Java",
+        "javascript": "JavaScript",
+        "typescript": "TypeScript",
+        "c++": "C++",
+        "c#": "C#",
+    }
+    for level, skill in re.findall(
+        r"\b(beginner|intermediate|advanced|expert)?\s*"
+        r"(python|sql|java|javascript|typescript|c\+\+|c#)\b",
+        lowered,
+    ):
+        skills.append(
+            {
+                "name": skill_names[skill],
+                "level": level if level else None,
+                "evidence": "SELF_DECLARED",
+            }
+        )
+    if skills:
+        profile_updates["declaredSkills"] = skills
+
+    interest = re.search(
+        r"\b(?:interested in|enjoy|like)\s+([^.;!?]+)", message, re.IGNORECASE
+    )
+    if interest:
+        interest_text = re.split(
+            r"\s+(?:and|but)\s+|,", interest.group(1), maxsplit=1, flags=re.IGNORECASE
+        )[0].strip()
+        if interest_text:
+            profile_updates["interests"] = [interest_text]
+    if profile_updates:
+        result["profileUpdates"] = profile_updates
+
+    stage = str(context.get("stage") or "")
+    exploration = any(marker in lowered for marker in ("explore", "find possible"))
+    if stage != "AWAITING_FORMAT" and "not sure" in lowered:
+        exploration = True
+    if exploration:
         result["goalKnown"] = False
-        return result
 
-    marker = re.search(r"goal\s*:\s*([a-zA-Z][\w /\-]{2,60})", message, re.IGNORECASE)
-    if marker:
-        result["goalKnown"] = True
-        result["targetDirection"] = marker.group(1).strip()
-        return result
+    candidates = [str(item) for item in context.get("candidateDirections", [])]
+    selection_cues = ("choose", "select", "pick", "go with", "prefer")
+    if stage == "AWAITING_DIRECTION" and not exploration:
+        for index, ordinal in enumerate(("first", "second", "third", "fourth")):
+            if index < len(candidates) and re.search(rf"\b{ordinal}\b", lowered):
+                result["selectedDirection"] = candidates[index]
+                result["goalKnown"] = True
+                break
+    for candidate in candidates:
+        if candidate.lower() in lowered and (
+            stage == "AWAITING_DIRECTION"
+            or any(cue in lowered for cue in selection_cues)
+        ):
+            result["selectedDirection"] = candidate
+            result["goalKnown"] = True
+            break
 
-    if "already know" in lowered:
+    if result["selectedDirection"] is None and not exploration:
+        direction_match = re.search(
+            r"\b(?:goal\s*(?:is|:)|target\s*(?:is|:)|focus on|become|prefer|"
+            r"pursue|work as|work in)\s+(?:an?\s+|the\s+)?([a-z][\w /+.#-]{2,60})",
+            message,
+            re.IGNORECASE,
+        )
+        if direction_match:
+            direction = re.split(
+                r"\s+(?:and|but)\s+|[,;.!?]",
+                direction_match.group(1),
+                maxsplit=1,
+                flags=re.IGNORECASE,
+            )[0].strip()
+            if direction:
+                result["goalKnown"] = True
+                result["targetDirection"] = direction
+
+    if result["goalKnown"] is None and "already know" in lowered:
         result["goalKnown"] = True
-        return result
+
+    formats = {
+        "study plan": "STUDY_PLAN",
+        "roadmap": "ROADMAP",
+        "material list": "MATERIAL_LIST",
+        "course recommendation": "COURSE_RECOMMENDATION",
+    }
+    explicit_formats = {
+        support_format
+        for phrase, support_format in formats.items()
+        if phrase in lowered
+    }
+    if len(explicit_formats) == 1:
+        result["supportFormat"] = explicit_formats.pop()
+    elif not explicit_formats and not re.search(
+        r"\b(?:not|don't|do not|never|avoid|dislike|unsure|not sure)\b", lowered
+    ):
+        preference_markers = {
+            "ROADMAP": (
+                "hands-on",
+                "hands on",
+                "learn by doing",
+                "building projects",
+                "project-based",
+                "practical projects",
+                "milestones",
+            ),
+            "STUDY_PLAN": (
+                "structured",
+                "weekly",
+                "daily",
+                "schedule",
+                "step-by-step",
+                "step by step",
+                "regular steps",
+            ),
+            "MATERIAL_LIST": (
+                "reading",
+                "read documents",
+                "documentation",
+                "resources",
+                "self-paced",
+                "self paced",
+                "independently",
+            ),
+            "COURSE_RECOMMENDATION": (
+                "guided",
+                "instructor",
+                "lessons",
+                "video lessons",
+                "being taught",
+                "class",
+            ),
+        }
+        preferred_formats = {
+            support_format
+            for support_format, markers in preference_markers.items()
+            if any(
+                re.search(rf"(?<!\w){re.escape(marker)}(?!\w)", lowered)
+                for marker in markers
+            )
+        }
+        if len(preferred_formats) == 1:
+            result["supportFormat"] = preferred_formats.pop()
+
+    if result["targetDirection"] and re.match(
+        r"(?:learning|to learn|hands?[- ]on|guided|independent|self-paced|"
+        r"structured|reading|practical projects|courses?)\b",
+        result["targetDirection"],
+        re.IGNORECASE,
+    ):
+        result["targetDirection"] = None
+        result["goalKnown"] = None
 
     return result

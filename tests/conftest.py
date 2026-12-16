@@ -25,24 +25,8 @@ def client(app):
         yield test_client
 
 
-BEHAVIOUR_PROFILE = {
-    "declaredSkills": [
-        {"name": "Python", "level": "advanced"},
-        {"name": "SQL", "level": "intermediate"},
-    ],
-    "workExperience": {
-        "industry": "IT",
-        "roles": ["Software Developer"],
-        "description": "Builds backend services and data pipelines.",
-    },
-    "interests": ["artificial intelligence", "data"],
-    "motivations": ["continuous learning"],
-}
-
-
 def create_user(client: TestClient, **overrides):
-    payload = {"userId": "user-1", **BEHAVIOUR_PROFILE}
-    payload.update(overrides)
+    payload = {"userId": "user-1", **overrides}
     response = client.post("/users", json=payload)
     assert response.status_code == 201, response.text
     return response.json()

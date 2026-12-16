@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import re
 import uuid
 from typing import Any
 
@@ -39,9 +40,12 @@ from .prompts import load_prompt
 from .recommendation import RecommendationAgent
 from .replies import (
     DIRECTION_QUESTION,
-    FORMAT_QUESTION,
+    FORMAT_CHOICE_QUESTION,
     GOAL_QUESTION,
+    GeneratedReply,
     build_reply,
+    candidate_directions,
+    next_format_question,
     questions_for,
 )
 
@@ -70,6 +74,7 @@ class OrchestratorAgent:
         self.llm = llm
         self.intake_chain = StructuredChain(llm)
         self.intake_system_prompt = load_prompt("intake.txt")
+        self.reply_system_prompt = load_prompt("reply.txt")
 
     # Public operations --------------------------------------------------------
     async def create_user(
@@ -95,25 +100,43 @@ class OrchestratorAgent:
             ProfileChanges(updates=updates),
         )
 
-    async def create_session(self, user_id: str) -> SessionState:
+    async def create_session(
+        self, user_id: str, *, goal_known: bool | None = None
+    ) -> SessionState:
         profile = await self._get_or_create_profile(user_id)
         now = utc_now()
+        effective_goal_known = (
+            goal_known
+            if goal_known is not None
+            else True
+            if profile.selected_direction
+            else None
+        )
+        use_saved_direction = effective_goal_known is not False
         session = SessionState(
             session_id=f"session-{uuid.uuid4().hex[:12]}",
             user_id=user_id,
             profile_version=profile.profile_version,
-            goal_known=True if profile.selected_direction else None,
+            goal_known=effective_goal_known,
             target_direction=(
-                profile.selected_direction.name if profile.selected_direction else None
+                profile.selected_direction.name
+                if use_saved_direction and profile.selected_direction
+                else None
             ),
             selected_direction=(
-                profile.selected_direction.name if profile.selected_direction else None
+                profile.selected_direction.name
+                if use_saved_direction and profile.selected_direction
+                else None
             ),
             support_format=profile.support_format,
             created_at=now,
             updated_at=now,
         )
         return self.sessions.create_session(session)
+
+    async def list_user_sessions(self, user_id: str) -> list[SessionState]:
+        await self.profile_manager.load(user_id)
+        return self.sessions.list_sessions(user_id)
 
     def get_session(self, session_id: str) -> SessionState:
         session = self.sessions.get_session(session_id)
@@ -125,7 +148,13 @@ class OrchestratorAgent:
         self, session_id: str, command: MessageCommand
     ) -> TurnResult:
         session, profile = await self._load(session_id)
-        conversation_id = self._conversation_id()
+        previous_stage = session.stage
+        previous_pending_questions = list(session.pending_questions)
+        previous_selected_direction = session.selected_direction
+        skip_format = (
+            previous_stage == WorkflowStage.AWAITING_FORMAT
+            and _is_skip_answer(command.message)
+        )
         if session.stage == WorkflowStage.FAILED:
             session.stage = WorkflowStage.INTAKE
 
@@ -133,15 +162,48 @@ class OrchestratorAgent:
             session.append_turn("user", command.message.strip())
 
         changes = command.apply_to(session)
-        if self._should_extract(session, command):
+        if self._should_extract(session, command) and not skip_format:
             extraction = await self._extract_intake(session, command.message)
-            if extraction and extraction.confidence >= INTAKE_CONFIDENCE_THRESHOLD:
+            if extraction is None:
+                session.mark_failed("Unable to interpret the message. Please retry.")
+                return await self._finalize_turn(session, profile, advance=False)
+            elif (
+                extraction.confidence < INTAKE_CONFIDENCE_THRESHOLD
+            ):
+                session.stage = WorkflowStage.AWAITING_CLARIFICATION
+                session.pending_questions = [
+                    "Could you clarify what you would like to do next?"
+                ]
+                return await self._finalize_turn(
+                    session, profile, advance=False
+                )
+            elif extraction.confidence >= INTAKE_CONFIDENCE_THRESHOLD:
                 extraction.apply_to(session, changes)
+
+        defaulted_format = (
+            previous_stage == WorkflowStage.AWAITING_FORMAT
+            and session.selected_direction == previous_selected_direction
+            and session.support_format is None
+            and (skip_format or FORMAT_CHOICE_QUESTION in previous_pending_questions)
+        )
+        if defaulted_format:
+            session.support_format = SupportFormat.ROADMAP
+            changes.support_format = SupportFormat.ROADMAP
 
         if not changes.is_empty():
             profile = await self._write_user_data(session, profile, changes)
+            if (
+                previous_stage == WorkflowStage.AWAITING_FORMAT
+                and session.selected_direction == previous_selected_direction
+                and session.support_format is None
+            ):
+                session.pending_questions = previous_pending_questions
 
-        return await self._finalize_turn(session, profile, conversation_id)
+        return await self._finalize_turn(
+            session,
+            profile,
+            defaulted_format=defaulted_format,
+        )
 
     async def select_direction(
         self,
@@ -154,7 +216,6 @@ class OrchestratorAgent:
         direction = direction.strip()
         if not direction:
             raise ValueError("Direction must not be empty")
-        conversation_id = self._conversation_id()
         session.append_turn("user", f"Selected direction: {direction}")
 
         rationale = None
@@ -175,7 +236,25 @@ class OrchestratorAgent:
             selected_direction_rationale=rationale,
         )
         profile = await self._write_user_data(session, profile, changes)
-        return await self._finalize_turn(session, profile, conversation_id)
+        if session.stage == WorkflowStage.AWAITING_DIRECTION:
+            if not await self._ensure_gap_report(session, profile):
+                return await self._finalize_turn(
+                    session, profile, advance=False, honor_pending=True
+                )
+            skills = [gap.skill for gap in session.competency_report.potential_gaps]
+            if not skills:
+                skills = profile.target_competencies
+            skills_text = ", ".join(skills) if skills else "the core skills for this direction"
+            session.stage = WorkflowStage.AWAITING_CLARIFICATION
+            session.pending_questions = [
+                f"For {direction}, useful skills include {skills_text}. Which of these "
+                "competencies do you already have, and at what level? You can also "
+                "mention related skills or say if you are starting from scratch."
+            ]
+            return await self._finalize_turn(
+                session, profile, advance=False, honor_pending=True
+            )
+        return await self._finalize_turn(session, profile)
 
     async def set_support_format(
         self,
@@ -185,7 +264,6 @@ class OrchestratorAgent:
     ) -> TurnResult:
         session, profile = await self._load(session_id)
         self._assert_expected_version(profile, expected_profile_version)
-        conversation_id = self._conversation_id()
         session.append_turn("user", f"Preferred support format: {support_format.value}")
         session.support_format = support_format
         profile = await self._write_user_data(
@@ -193,7 +271,7 @@ class OrchestratorAgent:
             profile,
             ProfileChanges(support_format=support_format),
         )
-        return await self._finalize_turn(session, profile, conversation_id)
+        return await self._finalize_turn(session, profile)
 
     # Session/profile loading --------------------------------------------------
     async def _get_or_create_profile(self, user_id: str) -> UserProfile:
@@ -206,6 +284,9 @@ class OrchestratorAgent:
         session = self.sessions.get_session(session_id)
         if session is None:
             raise NotFoundError(f"Session {session_id} not found")
+        if session.stage == WorkflowStage.AWAITING_COMPETENCY_CHECK:
+            session.stage = WorkflowStage.INTAKE
+            session.pending_questions = []
         profile = await self.profile_manager.load(session.user_id)
         if session.profile_version != profile.profile_version:
             session = self._resync_session(session, profile)
@@ -233,6 +314,8 @@ class OrchestratorAgent:
         else:
             session.selected_direction = None
             session.target_direction = None
+            if session.goal_known is True:
+                session.goal_known = None
         session.support_format = profile.support_format
         return self.sessions.save_session(session)
 
@@ -285,6 +368,7 @@ class OrchestratorAgent:
         return True
 
     # Intake -------------------------------------------------------------------
+
     def _should_extract(self, session: SessionState, command: MessageCommand) -> bool:
         if not command.message.strip():
             return False
@@ -301,6 +385,7 @@ class OrchestratorAgent:
             WorkflowStage.AWAITING_CLARIFICATION,
             WorkflowStage.AWAITING_DIRECTION,
             WorkflowStage.AWAITING_FORMAT,
+            WorkflowStage.COMPLETED,
             WorkflowStage.FAILED,
         }
 
@@ -317,7 +402,13 @@ class OrchestratorAgent:
             "stage": session.stage.value,
             "goalKnown": session.goal_known,
             "targetDirection": session.target_direction,
+            "selectedDirection": session.selected_direction,
             "candidateDirections": candidates,
+            "pendingQuestions": session.pending_questions,
+            "recentTurns": [
+                {"role": turn.role, "content": turn.content}
+                for turn in session.conversation[:-1][-10:]
+            ],
             "supportFormat": (
                 session.support_format.value if session.support_format else None
             ),
@@ -339,21 +430,69 @@ class OrchestratorAgent:
         self,
         session: SessionState,
         profile: UserProfile,
-        conversation_id: str,
+        *,
+        advance: bool = True,
+        defaulted_format: bool = False,
+        honor_pending: bool = False,
     ) -> TurnResult:
-        await self._advance(session, profile, conversation_id)
-        reply = build_reply(session)
+        if advance:
+            await self._advance(session, profile)
+        if honor_pending and session.pending_questions:
+            reply = build_reply(session)
+        else:
+            reply = await self._generate_reply(session)
+        if defaulted_format:
+            reply = (
+                "I'll use a roadmap as a default; "
+                "we can change it whenever you like.\n\n" + reply
+            )
         session.append_turn("assistant", reply)
         saved = self.sessions.save_session(session)
-        return TurnResult.from_session(saved, reply, conversation_id)
+        return TurnResult.from_session(saved, reply)
+
+    async def _generate_reply(self, session: SessionState) -> str:
+        fallback = build_reply(session)
+        context = {
+            "stage": session.stage.value,
+            "pendingQuestions": session.pending_questions,
+            "candidateDirections": [
+                item.model_dump(mode="json", by_alias=True)
+                for item in candidate_directions(session)
+            ],
+            "selectedDirection": session.selected_direction,
+            "supportFormat": (
+                session.support_format.value if session.support_format else None
+            ),
+            "recommendation": (
+                session.recommendation.model_dump(mode="json", by_alias=True)
+                if session.stage == WorkflowStage.COMPLETED and session.recommendation
+                else None
+            ),
+            "recentTurns": [
+                {"role": turn.role, "content": turn.content}
+                for turn in session.conversation[-10:]
+            ],
+            "fallbackReply": fallback,
+        }
+        try:
+            result = await self.intake_chain.invoke(
+                action="reply",
+                system_prompt=self.reply_system_prompt,
+                context=context,
+                schema=GeneratedReply,
+            )
+            return result.reply
+        except LLMError as exc:
+            logger.warning("Reply generation failed: %s", exc)
+            return fallback
 
     async def _advance(
         self,
         session: SessionState,
         profile: UserProfile,
-        conversation_id: str,
     ) -> None:
         session.last_error = None
+
 
         if session.goal_known is None:
             session.stage = WorkflowStage.AWAITING_CLARIFICATION
@@ -374,35 +513,35 @@ class OrchestratorAgent:
             )
 
         if session.selected_direction:
-            await self._continue_with_direction(session, profile, conversation_id)
+            await self._continue_with_direction(session, profile)
             return
 
-        await self._run_discovery(session, profile, conversation_id)
+        await self._run_discovery(session, profile)
 
     async def _continue_with_direction(
         self,
         session: SessionState,
         profile: UserProfile,
-        conversation_id: str,
     ) -> None:
         if profile.support_format is None:
             session.stage = WorkflowStage.AWAITING_FORMAT
-            session.pending_questions = [FORMAT_QUESTION]
+            session.pending_questions = [
+                next_format_question(session.pending_questions)
+            ]
             return
 
-        if not await self._ensure_gap_report(session, profile, conversation_id):
+        if not await self._ensure_gap_report(session, profile):
             return
-        await self._run_plan(session, profile, conversation_id)
+        await self._run_plan(session, profile)
 
     async def _run_discovery(
         self,
         session: SessionState,
         profile: UserProfile,
-        conversation_id: str,
     ) -> None:
         session.stage = WorkflowStage.ASSESSING
-        tasks = self._discovery_tasks(session, profile, conversation_id)
-        if not await self._execute_analysis_tasks(session, tasks, conversation_id):
+        tasks = self._discovery_tasks(session, profile)
+        if not await self._execute_analysis_tasks(session, tasks):
             return
         if not await self._write_derived(session, profile):
             return
@@ -426,7 +565,6 @@ class OrchestratorAgent:
         self,
         session: SessionState,
         profile: UserProfile,
-        conversation_id: str,
     ) -> list[tuple[str, Any]]:
         tasks: list[tuple[str, Any]] = []
         if not self._interest_report_is_current(session, profile):
@@ -434,7 +572,6 @@ class OrchestratorAgent:
                 user_id=profile.user_id,
                 session_id=session.session_id,
                 profile_version=profile.profile_version,
-                conversation_id=conversation_id,
                 interests=profile.interests,
                 motivations=profile.motivations,
                 preferred_tasks=profile.preferred_tasks,
@@ -449,7 +586,6 @@ class OrchestratorAgent:
                 user_id=profile.user_id,
                 session_id=session.session_id,
                 profile_version=profile.profile_version,
-                conversation_id=conversation_id,
                 work_experience=profile.work_experience,
                 declared_skills=profile.declared_skills,
                 target_competencies=profile.target_competencies,
@@ -465,7 +601,6 @@ class OrchestratorAgent:
         self,
         session: SessionState,
         tasks: list[tuple[str, Any]],
-        conversation_id: str,
     ) -> bool:
         if not tasks:
             return True
@@ -489,7 +624,6 @@ class OrchestratorAgent:
                 result.status,
                 result.profile_version,
                 result,
-                conversation_id,
             )
         return True
 
@@ -521,7 +655,6 @@ class OrchestratorAgent:
         self,
         session: SessionState,
         profile: UserProfile,
-        conversation_id: str,
     ) -> bool:
         selected = session.selected_direction
         if (
@@ -541,7 +674,6 @@ class OrchestratorAgent:
             user_id=profile.user_id,
             session_id=session.session_id,
             profile_version=profile.profile_version,
-            conversation_id=conversation_id,
             work_experience=profile.work_experience,
             declared_skills=profile.declared_skills,
             target_competencies=profile.target_competencies,
@@ -557,7 +689,6 @@ class OrchestratorAgent:
             report.status,
             report.profile_version,
             report,
-            conversation_id,
         )
 
         if _single_report_failed(report):
@@ -579,7 +710,6 @@ class OrchestratorAgent:
         self,
         session: SessionState,
         profile: UserProfile,
-        conversation_id: str,
     ) -> None:
         if (
             session.recommendation
@@ -593,7 +723,7 @@ class OrchestratorAgent:
             not session.competency_report
             or session.gap_analysis_direction != session.selected_direction
         ):
-            if not await self._ensure_gap_report(session, profile, conversation_id):
+            if not await self._ensure_gap_report(session, profile):
                 return
 
         interest_report = session.interest_report
@@ -607,7 +737,6 @@ class OrchestratorAgent:
             user_id=profile.user_id,
             session_id=session.session_id,
             profile_version=profile.profile_version,
-            conversation_id=conversation_id,
             selected_direction=session.selected_direction or "",
             competency_report=session.competency_report,
             interest_report=interest_report,
@@ -626,7 +755,6 @@ class OrchestratorAgent:
             result.status,
             result.profile_version,
             result,
-            conversation_id,
         )
 
         if result.status == Status.FAILED:
@@ -677,11 +805,9 @@ class OrchestratorAgent:
         status: Status,
         profile_version: int,
         report: Any,
-        conversation_id: str,
     ) -> None:
         record = AuditRecord.from_report(
             session=session,
-            conversation_id=conversation_id,
             agent=agent,
             status=status,
             profile_version=profile_version,
@@ -692,10 +818,6 @@ class OrchestratorAgent:
         except Exception:
             logger.exception("Failed to write audit record for %s", agent)
 
-    @staticmethod
-    def _conversation_id() -> str:
-        return f"conv-{uuid.uuid4().hex[:12]}"
-
 
 def _single_report_failed(report: Any) -> bool:
     return report.status == Status.FAILED
@@ -703,3 +825,27 @@ def _single_report_failed(report: Any) -> bool:
 
 def _single_report_incomplete(report: Any) -> bool:
     return report.status == Status.INCOMPLETE
+
+
+def _is_skip_answer(message: str) -> bool:
+    lowered = message.strip().casefold()
+    if re.search(
+        r"\b(?:don't|do not|not|never)\s+(?:(?:want|prefer) to\s+)?(?:skip|pass)\b",
+        lowered,
+    ):
+        return False
+    return bool(
+        re.search(
+            r"^(?:please\s+)?(?:skip|pass)(?:\s+(?:this|it|that|for now))?[.!?]*$|"
+            r"\b(?:skip|pass)\s+(?:this|it|that|the\s+(?:question|exercise|check))\b|"
+            r"\b(?:rather|prefer to|want to|let's|can we)\s+(?:skip|pass)\b|"
+            r"\b(?:move|moving) on\b|"
+            r"\b(?:rather not|prefer not to)\s+(?:answer|do|continue|respond)\b|"
+            r"\b(?:don't|do not|doesn't|does not) want to\s+"
+            r"(?:answer|do|continue|respond)\b|"
+            r"\bleave (?:this|it|that) (?:for now|for later|there)\b",
+            lowered,
+        )
+    )
+
+
