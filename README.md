@@ -1,6 +1,6 @@
-# SkillPath backend
+# SkillPath
 
-Initial backend implementation of SkillPath, a multi-agent service that helps
+SkillPath is a multi-agent service with a local browser interface that helps
 professionals review their competences, choose a development direction, identify gaps
 and generate a personalised learning plan.
 
@@ -90,6 +90,7 @@ src/skillpath/
   api/                        HTTP routes and request schemas
   prompts/                    English system prompts
 tests/                        Agent, profile manager, LLM, orchestrator and API tests
+frontend/                     React/TypeScript GUI and browser tests
 ```
 
 ## Setup
@@ -152,6 +153,31 @@ python -m skillpath.main
 ```
 
 Interactive API documentation is available at `http://127.0.0.1:8000/docs`.
+
+### Browser interface
+
+The GUI is intended for a trusted local/demo environment with synthetic data:
+there is no authentication or authorization. The fake LLM produces illustrative,
+generic results. External LLM providers receive submitted context.
+
+With the backend running, use Node.js 20.19+ or 22.12+ in a second terminal:
+
+```powershell
+cd frontend
+npm ci
+npm run dev
+```
+
+Open `http://127.0.0.1:5173`. Vite proxies `/api` to
+`http://127.0.0.1:8000`; set `SKILLPATH_API_TARGET` before starting Vite to use a
+different backend address. The GUI stores the session ID in browser storage for
+resume; “Forget on this browser” does not delete server data. List profile fields
+are additive; the current API does not provide list item deletion.
+
+`npm run build` type-checks and builds the frontend into `frontend/dist`. For a
+production-style deployment, serve the SPA with a same-origin `/api` reverse proxy
+that strips the prefix and forwards to FastAPI. Do not expose it publicly without
+adding authentication, authorization and data lifecycle controls.
 
 ## HTTP API
 
@@ -280,6 +306,22 @@ ruff check src tests
 ruff format --check src tests
 ```
 
+For browser tests, install frontend dependencies as above, activate the Python
+environment with the backend dependencies installed, then run:
+
+```powershell
+cd frontend
+npx playwright install --only-shell chromium
+npm run test:e2e
+```
+
+The browser suite starts its own Vite server and a test-only fake-LLM backend on
+ports 15174 and 18373, using an in-memory SQLite database. It requires both ports
+to be free and does not use external LLM credentials.
+Alternatively, if Microsoft Edge is installed, set
+`SKILLPATH_PLAYWRIGHT_CHANNEL=msedge` before `npm run test:e2e` to use it instead
+of installing Playwright's Chromium.
+
 The suite covers:
 
 - agent success, invalid JSON repair and failure paths;
@@ -288,6 +330,11 @@ The suite covers:
 - profile manager user-data/derived writes, merging and staleness rejection;
 - optimistic concurrency and recommendation freshness;
 - HTTP endpoints, direct worker calls and persistence across restarts.
+
+For proposed career-persona journeys and model-quality evaluation, see
+[CAREER_E2E_TEST_DESIGN.md](CAREER_E2E_TEST_DESIGN.md). The proposed browser
+interface and its implementation phases are described in
+[GUI_IMPLEMENTATION_PLAN.md](GUI_IMPLEMENTATION_PLAN.md).
 
 ## Current limitations
 
