@@ -108,10 +108,11 @@ PAYLOADS = {
         "status": "COMPLETED",
         "candidateDirections": [
             {
-                "name": "Backend engineering",
+                "name": f"Direction {index}",
                 "explanation": "Fits skills.",
                 "confidence": 0.8,
             }
+            for index in range(6)
         ],
         "explanations": [],
         "missingFields": [],

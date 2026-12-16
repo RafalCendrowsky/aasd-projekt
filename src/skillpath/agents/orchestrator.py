@@ -109,7 +109,6 @@ class OrchestratorAgent:
             selected_direction=(
                 profile.selected_direction.name if profile.selected_direction else None
             ),
-            support_format=profile.support_format,
             created_at=now,
             updated_at=now,
         )
@@ -233,7 +232,6 @@ class OrchestratorAgent:
         else:
             session.selected_direction = None
             session.target_direction = None
-        session.support_format = profile.support_format
         return self.sessions.save_session(session)
 
     @staticmethod
@@ -385,14 +383,15 @@ class OrchestratorAgent:
         profile: UserProfile,
         conversation_id: str,
     ) -> None:
-        if profile.support_format is None:
+        support_format = session.support_format
+        if support_format is None:
             session.stage = WorkflowStage.AWAITING_FORMAT
             session.pending_questions = [FORMAT_QUESTION]
             return
 
         if not await self._ensure_gap_report(session, profile, conversation_id):
             return
-        await self._run_plan(session, profile, conversation_id)
+        await self._run_plan(session, profile, conversation_id, support_format)
 
     async def _run_discovery(
         self,
@@ -435,6 +434,7 @@ class OrchestratorAgent:
                 session_id=session.session_id,
                 profile_version=profile.profile_version,
                 conversation_id=conversation_id,
+                career_summary=profile.career_summary,
                 interests=profile.interests,
                 motivations=profile.motivations,
                 preferred_tasks=profile.preferred_tasks,
@@ -450,6 +450,7 @@ class OrchestratorAgent:
                 session_id=session.session_id,
                 profile_version=profile.profile_version,
                 conversation_id=conversation_id,
+                career_summary=profile.career_summary,
                 work_experience=profile.work_experience,
                 declared_skills=profile.declared_skills,
                 target_competencies=profile.target_competencies,
@@ -542,6 +543,7 @@ class OrchestratorAgent:
             session_id=session.session_id,
             profile_version=profile.profile_version,
             conversation_id=conversation_id,
+            career_summary=profile.career_summary,
             work_experience=profile.work_experience,
             declared_skills=profile.declared_skills,
             target_competencies=profile.target_competencies,
@@ -580,6 +582,7 @@ class OrchestratorAgent:
         session: SessionState,
         profile: UserProfile,
         conversation_id: str,
+        support_format: SupportFormat,
     ) -> None:
         if (
             session.recommendation
@@ -608,10 +611,11 @@ class OrchestratorAgent:
             session_id=session.session_id,
             profile_version=profile.profile_version,
             conversation_id=conversation_id,
+            career_summary=profile.career_summary,
             selected_direction=session.selected_direction or "",
             competency_report=session.competency_report,
             interest_report=interest_report,
-            support_format=profile.support_format or SupportFormat.ROADMAP,
+            support_format=support_format,
             interests=profile.interests,
             motivations=profile.motivations,
             preferred_tasks=profile.preferred_tasks,

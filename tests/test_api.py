@@ -1,3 +1,6 @@
+import json
+
+import pytest
 from fastapi.testclient import TestClient
 
 from skillpath.config import Settings
@@ -28,7 +31,8 @@ def test_full_discovery_flow(client):
     payload = message.json()
     assert payload["stage"] == "AWAITING_DIRECTION"
     assert payload["status"] == "COMPLETED"
-    assert len(payload["candidateDirections"]) >= 2
+    names = {item["name"].strip().casefold() for item in payload["candidateDirections"]}
+    assert len(names) >= 6
     direction = payload["candidateDirections"][0]["name"]
 
     selected = client.post(
@@ -82,6 +86,139 @@ def test_known_target_flow_completes_in_one_turn(client):
     assert payload["interestReport"] is None
     assert payload["recommendation"]["status"] == "COMPLETED"
     assert payload["selectedDirection"] == "Backend engineering"
+
+
+def test_summary_only_profile_is_available_to_all_agents(client):
+    summary = "I build Java services and enjoy working with environmental data."
+    create_user(
+        client,
+        careerSummary=summary,
+        declaredSkills=[],
+        workExperience={"industry": None, "roles": [], "description": None},
+        interests=[],
+        motivations=[],
+    )
+    assert client.get("/users/user-1/profile").json()["careerSummary"] == summary
+    session_id = create_session(client)
+    discovery = client.post(
+        f"/sessions/{session_id}/messages",
+        json={"message": "explore", "goalKnown": False},
+    ).json()
+    assert discovery["stage"] == "AWAITING_DIRECTION"
+    assert len(discovery["candidateDirections"]) >= 6
+    assert discovery["competencyReport"]["declaredSkills"] == []
+
+    client.post(
+        f"/sessions/{session_id}/direction",
+        json={"direction": discovery["candidateDirections"][0]["name"]},
+    )
+    completed = client.post(
+        f"/sessions/{session_id}/support-format",
+        json={"supportFormat": "ROADMAP"},
+    ).json()
+    assert completed["stage"] == "COMPLETED"
+    calls = client.app.state.llm.calls
+    for action in ("interest", "competency", "recommendation"):
+        matching = [call for call in calls if call.action == action]
+        assert matching
+        for call in matching:
+            context = json.loads(call.user_prompt.split("CONTEXT:\n", 1)[1])
+            assert context["careerSummary"] == summary
+
+
+def test_summary_can_be_edited_and_cleared_without_changing_other_fields(client):
+    profile = create_user(client, careerSummary="Original summary")
+    user_id = profile["userId"]
+    updated = client.put(
+        f"/users/{user_id}/profile",
+        json={"expectedVersion": profile["profileVersion"], "careerSummary": "Updated"},
+    ).json()
+    assert updated["careerSummary"] == "Updated"
+    assert updated["declaredSkills"] == profile["declaredSkills"]
+    assert updated["profileVersion"] == profile["profileVersion"] + 1
+
+    unchanged = client.put(
+        f"/users/{user_id}/profile",
+        json={"expectedVersion": updated["profileVersion"], "careerSummary": "Updated"},
+    ).json()
+    assert unchanged["profileVersion"] == updated["profileVersion"]
+    cleared = client.put(
+        f"/users/{user_id}/profile",
+        json={"expectedVersion": unchanged["profileVersion"], "careerSummary": ""},
+    ).json()
+    assert cleared["careerSummary"] == ""
+    assert client.get(f"/users/{user_id}/profile").json()["careerSummary"] == ""
+
+
+@pytest.mark.parametrize("second_format", ["ROADMAP", "STUDY_PLAN"])
+def test_new_session_asks_for_format_again(client, second_format):
+    create_user(client)
+    first_session = create_session(client)
+    first = client.post(
+        f"/sessions/{first_session}/messages",
+        json={
+            "message": "start",
+            "goalKnown": True,
+            "targetDirection": "Backend engineering",
+            "supportFormat": "ROADMAP",
+        },
+    )
+    assert first.json()["stage"] == "COMPLETED"
+
+    second_session = create_session(client)
+    assert client.get(f"/sessions/{second_session}").json()["supportFormat"] is None
+    profile = client.get("/users/user-1/profile").json()
+    update = client.put(
+        "/users/user-1/profile",
+        json={"expectedVersion": profile["profileVersion"], "interests": ["robotics"]},
+    )
+    assert update.status_code == 200
+    second = client.post(
+        f"/sessions/{second_session}/messages",
+        json={"message": "same direction", "targetDirection": "Backend engineering"},
+    )
+    assert second.json()["stage"] == "AWAITING_FORMAT"
+    assert second.json()["recommendation"] is None
+
+    completed = client.post(
+        f"/sessions/{second_session}/support-format",
+        json={"supportFormat": second_format},
+    ).json()
+    assert completed["stage"] == "COMPLETED"
+    assert completed["supportFormat"] == second_format
+    assert second_format.lower() in completed["recommendation"]["rationale"]
+
+
+def test_session_keeps_its_format_when_other_session_updates_profile(client):
+    create_user(client)
+    first_session = create_session(client)
+    first = client.post(
+        f"/sessions/{first_session}/messages",
+        json={
+            "message": "start",
+            "targetDirection": "Backend engineering",
+            "supportFormat": "ROADMAP",
+        },
+    )
+    assert first.json()["stage"] == "COMPLETED"
+
+    second_session = create_session(client)
+    second = client.post(
+        f"/sessions/{second_session}/messages",
+        json={
+            "message": "start",
+            "targetDirection": "Backend engineering",
+            "supportFormat": "STUDY_PLAN",
+        },
+    )
+    assert second.json()["stage"] == "COMPLETED"
+
+    refreshed = client.post(
+        f"/sessions/{first_session}/messages", json={"message": ""}
+    ).json()
+    assert refreshed["stage"] == "COMPLETED"
+    assert refreshed["supportFormat"] == "ROADMAP"
+    assert "roadmap" in refreshed["recommendation"]["rationale"]
 
 
 def test_message_can_change_confirmed_direction(client):

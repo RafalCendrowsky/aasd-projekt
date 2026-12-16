@@ -201,55 +201,45 @@ def _context_from_prompt(prompt: str) -> dict[str, Any]:
 def _default_interest(context: dict[str, Any]) -> dict[str, Any]:
     interests = [str(item) for item in context.get("interests", [])]
     target = context.get("targetDirection")
-    primary = interests[0] if interests else "software development"
+    primary = interests[0] if interests else None
     if target:
         candidates = [
             {
                 "name": target,
-                "explanation": (
-                    f"The stated target matches the profile interest in {primary}."
-                ),
-                "confidence": 0.9,
+                "explanation": "The user stated this target direction.",
+                "confidence": None,
             },
             {
                 "name": f"Senior {target}",
                 "explanation": "A longer-term variant of the stated target.",
-                "confidence": 0.65,
+                "confidence": None,
             },
         ]
     else:
+        directions = [
+            "Backend engineering",
+            "Data engineering",
+            "Technical product management",
+            "Cybersecurity",
+            "User experience research",
+            "Technical education",
+            "Sustainability analysis",
+            "Operations and process improvement",
+        ]
+        explanation = (
+            f"An example to explore in relation to your interest in {primary}."
+            if primary
+            else "An example direction to explore."
+        )
         candidates = [
-            {
-                "name": "Backend engineering",
-                "explanation": (
-                    "Combines the declared technical skills with an interest in "
-                    f"{primary}."
-                ),
-                "confidence": 0.86,
-            },
-            {
-                "name": "Data engineering",
-                "explanation": (
-                    "Uses analytical strengths and can build on existing data-oriented "
-                    "experience."
-                ),
-                "confidence": 0.74,
-            },
-            {
-                "name": "Technical product management",
-                "explanation": (
-                    "Leverages domain experience and communication strengths while "
-                    "moving closer to product decisions."
-                ),
-                "confidence": 0.62,
-            },
+            {"name": name, "explanation": explanation, "confidence": None}
+            for name in directions
         ]
     return {
         "status": "COMPLETED",
         "candidateDirections": candidates,
         "explanations": [
-            "Directions combine current skills, stated interests and practical "
-            "constraints."
+            "These example directions are illustrative, not personalized assessments."
         ],
         "missingFields": [],
     }
@@ -287,6 +277,7 @@ def _default_competency(context: dict[str, Any]) -> dict[str, Any]:
     has_experience = bool(
         work.get("description") or work.get("roles") or work.get("industry")
     )
+    has_summary = bool(str(context.get("careerSummary") or "").strip())
     include_gaps = bool(context.get("includeGaps"))
     target = context.get("targetDirection")
     target_competencies = [
@@ -294,7 +285,7 @@ def _default_competency(context: dict[str, Any]) -> dict[str, Any]:
     ]
 
     missing_fields: list[str] = []
-    if not declared and not has_experience:
+    if not declared and not has_experience and not has_summary:
         missing_fields.append("declaredSkills")
     if include_gaps and not target and not target_competencies:
         missing_fields.append("targetDirection")

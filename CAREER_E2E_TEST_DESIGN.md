@@ -9,14 +9,14 @@ information, direction changes, version conflicts and restart persistence. These
 in-process API integration tests, not browser end-to-end tests.
 
 They do not compare distinct career personas or establish that suggestions actually
-fit each person's skills and interests. The default fake LLM returns the same three
-discovery directions for every profile, and its canned explanations can assume
-experience the user did not provide. It is useful for wiring tests, not quality
-evaluation.
+fit each person's skills and interests. The default fake LLM returns the same eight
+illustrative discovery directions for every profile and does not interpret the career
+summary as a real model would. It is useful for wiring tests, not quality evaluation.
 
-The interest agent currently receives interests and preferences, **not** work
-experience or declared skills. The competency agent receives experience and skills
-separately. Discovery displays the interest agent's directions; there is no explicit
+The interest agent receives the career summary, interests and preferences, but not
+the separate structured work experience or declared skills fields. The competency
+agent receives the summary and those structured fields. Discovery displays the interest
+agent's directions; there is no explicit
 cross-agent ranking based on both reports. Therefore, a test requiring directions to
 be demonstrably tailored to both X and Y is a **product acceptance goal**, not a
 guarantee of today's implementation.
@@ -67,7 +67,7 @@ Run once for each persona, using a distinct user ID and database per case.
 2. `POST /sessions/{sessionId}/messages` with
    `{"message":"I want to explore new career options.","goalKnown":false}`.
    Assert HTTP 200, `stage=AWAITING_DIRECTION`, `status=COMPLETED`, nonempty
-   `candidateDirections`, completed interest and competency reports, and no
+   at least six distinct `candidateDirections`, completed interest and competency reports, and no
    recommendation. `status=COMPLETED` here describes the step, not the whole journey.
 3. Inspect recorded LLM requests: interest context contains the persona's interests,
    preferences and constraints; discovery competency context contains their work
@@ -92,7 +92,7 @@ Run once for each persona, using a distinct user ID and database per case.
    unchanged in the API responses; audit records can include multiple competency
    reports.
 
-**Fixture behavior:** return persona-specific interest candidates, a discovery
+**Fixture behavior:** return at least six distinct persona-specific interest candidates, a discovery
 competency report, a target-specific gap report and a recommendation referencing
 the selected direction and scripted gaps. Branch the fake handler by action and
 `includeGaps`, not by call order: discovery runs concurrently. Record requests and

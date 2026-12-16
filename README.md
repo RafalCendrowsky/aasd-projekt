@@ -171,8 +171,15 @@ npm run dev
 Open `http://127.0.0.1:5173`. Vite proxies `/api` to
 `http://127.0.0.1:8000`; set `SKILLPATH_API_TARGET` before starting Vite to use a
 different backend address. The GUI stores the session ID in browser storage for
-resume; “Forget on this browser” does not delete server data. List profile fields
-are additive; the current API does not provide list item deletion.
+resume; “Forget on this browser” does not delete server data. Enter a short career
+summary under “About you”; structured profile fields remain available under
+“Detailed profile (optional)”. List profile fields are additive; the current API
+does not provide list item deletion.
+
+Open-ended exploration offers at least six distinct directions when successful.
+The fake provider supplies eight generic examples and does not interpret the summary
+as a real career adviser would. Each new session asks for a support format again,
+even when the same direction was used previously.
 
 `npm run build` type-checks and builds the frontend into `frontend/dist`. For a
 production-style deployment, serve the SPA with a same-origin `/api` reverse proxy

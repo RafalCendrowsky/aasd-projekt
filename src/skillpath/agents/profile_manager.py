@@ -142,6 +142,10 @@ class ProfileManager:
         self, profile: UserProfile, updates: ProfileUpdateFields
     ) -> bool:
         changed = False
+        if updates.career_summary is not None:
+            if profile.career_summary != updates.career_summary:
+                profile.career_summary = updates.career_summary
+                changed = True
         if updates.work_experience is not None:
             if profile.work_experience != updates.work_experience:
                 profile.work_experience = updates.work_experience

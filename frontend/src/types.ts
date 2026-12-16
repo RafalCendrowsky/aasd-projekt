@@ -64,6 +64,7 @@ export interface Recommendation {
 }
 
 export interface ProfileFields {
+  careerSummary?: string | null;
   workExperience?: {
     industry: string | null;
     roles: string[];
@@ -81,6 +82,7 @@ export interface ProfileFields {
 export interface UserProfile {
   userId: string;
   profileVersion: number;
+  careerSummary: string | null;
   workExperience: NonNullable<ProfileFields["workExperience"]>;
   declaredSkills: Skill[];
   interests: string[];

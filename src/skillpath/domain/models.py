@@ -115,6 +115,7 @@ class ProfileReports(ApiModel):
 class UserProfile(ApiModel):
     user_id: str
     profile_version: int = 1
+    career_summary: str | None = None
     work_experience: WorkExperience = Field(default_factory=WorkExperience)
     declared_skills: list[Skill] = Field(default_factory=list)
     transferable_skills: list[Skill] = Field(default_factory=list)
@@ -134,6 +135,7 @@ class UserProfile(ApiModel):
 
 
 class ProfileUpdateFields(ApiModel):
+    career_summary: str | None = None
     work_experience: WorkExperience | None = None
     declared_skills: list[Skill] | None = None
     transferable_skills: list[Skill] | None = None
@@ -149,6 +151,7 @@ class ProfileUpdateFields(ApiModel):
         return all(
             getattr(self, name) is None
             for name in (
+                "career_summary",
                 "work_experience",
                 "declared_skills",
                 "transferable_skills",
@@ -253,6 +256,7 @@ class InterestContext(ApiModel):
     session_id: str
     profile_version: int
     conversation_id: str
+    career_summary: str | None = None
     interests: list[str] = Field(default_factory=list)
     motivations: list[str] = Field(default_factory=list)
     preferred_tasks: list[str] = Field(default_factory=list)
@@ -266,6 +270,7 @@ class CompetencyContext(ApiModel):
     session_id: str
     profile_version: int
     conversation_id: str
+    career_summary: str | None = None
     work_experience: WorkExperience = Field(default_factory=WorkExperience)
     declared_skills: list[Skill] = Field(default_factory=list)
     target_competencies: list[str] = Field(default_factory=list)
@@ -278,6 +283,7 @@ class RecommendationContext(ApiModel):
     session_id: str
     profile_version: int
     conversation_id: str
+    career_summary: str | None = None
     selected_direction: str
     competency_report: CompetencyReport
     interest_report: InterestReport | None = None

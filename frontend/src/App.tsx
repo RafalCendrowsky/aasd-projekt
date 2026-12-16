@@ -21,7 +21,8 @@ export default function App() {
   function storeProfile(next: UserProfile, checkForExternalChanges = true) {
     const previous = profileRef.current;
     if (checkForExternalChanges && previous && previous.userId === next.userId &&
-      (JSON.stringify(previous.workExperience) !== JSON.stringify(next.workExperience) ||
+      (previous.careerSummary !== next.careerSummary ||
+       JSON.stringify(previous.workExperience) !== JSON.stringify(next.workExperience) ||
        previous.preferredEnvironment !== next.preferredEnvironment ||
        JSON.stringify(previous.declaredSkills) !== JSON.stringify(next.declaredSkills))) {
       setConflict(true);

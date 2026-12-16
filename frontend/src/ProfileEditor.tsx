@@ -14,6 +14,7 @@ const items = (value: string) =>
   value.split(/[\n,]/).map((item) => item.trim()).filter(Boolean);
 
 export default function ProfileEditor({ profile, busy, conflict, onAcknowledgeConflict, onSave }: Props) {
+  const [summary, setSummary] = useState(profile.careerSummary ?? "");
   const [industry, setIndustry] = useState(profile.workExperience.industry ?? "");
   const [roles, setRoles] = useState(profile.workExperience.roles.join(", "));
   const [experience, setExperience] = useState(profile.workExperience.description ?? "");
@@ -41,6 +42,7 @@ export default function ProfileEditor({ profile, busy, conflict, onAcknowledgeCo
     }
     setValidation("");
     const saved = await onSave({
+      ...(summary.trim() || profile.careerSummary ? { careerSummary: summary.trim() } : {}),
       workExperience: {
         industry: industry.trim() || null,
         roles: items(roles),
@@ -84,12 +86,19 @@ export default function ProfileEditor({ profile, busy, conflict, onAcknowledgeCo
       <p className="muted">Share what you know today. You can add more as you go.</p>
       {conflict && <div className="notice warning" role="alert">
         <strong>Review the latest saved profile before saving your draft.</strong>
+        <p>Saved summary: {profile.careerSummary || "not specified"}.</p>
         <p>Saved experience: {profile.workExperience.industry || "No industry"}; {profile.workExperience.roles.join(", ") || "no roles"}; {profile.workExperience.description || "no description"}. Preferred environment: {profile.preferredEnvironment || "not specified"}.</p>
-        <p>Your editable fields still contain your unsaved draft. Saving may replace the latest work experience.</p>
+        <p>Your editable fields still contain your unsaved draft. Saving may replace the latest summary and work experience.</p>
         <button type="button" className="text-button" onClick={onAcknowledgeConflict}>I reviewed the latest profile; keep my draft</button>
       </div>}
       <form onSubmit={submit}>
         <fieldset disabled={busy}>
+        <label>About you
+          <textarea value={summary} onChange={(event) => setSummary(event.target.value)} rows={5} placeholder="Describe your experience, skills, interests and what you want to explore." />
+        </label>
+        <p className="hint">A short description is enough to get started. Add details below if you wish.</p>
+        <details>
+          <summary>Detailed profile (optional)</summary>
         <div className="field-grid">
           <label>Industry
             <input value={industry} onChange={(event) => setIndustry(event.target.value)} placeholder="e.g. Software" />
@@ -137,6 +146,7 @@ export default function ProfileEditor({ profile, busy, conflict, onAcknowledgeCo
           <label>Add constraints<input value={constraints} onChange={(event) => setConstraints(event.target.value)} /></label>
           <ProfileList title="Target competencies" values={profile.targetCompetencies} />
           <label>Add target competencies<input value={targets} onChange={(event) => setTargets(event.target.value)} /></label>
+        </details>
         </details>
         {validation && <p className="notice error" role="alert">{validation}</p>}
         <button className="button secondary" disabled={conflict} type="submit">Save profile</button>

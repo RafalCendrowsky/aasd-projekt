@@ -8,6 +8,7 @@ async function start(page: Page) {
 }
 
 async function addProfile(page: Page, skills: string, interests = "artificial intelligence") {
+  await page.getByText("Detailed profile (optional)").click();
   await page.getByLabel("Roles").fill("Backend developer");
   await page.getByLabel("Add skills").fill(skills);
   await page.getByLabel("Add interests").fill(interests);
@@ -27,7 +28,33 @@ test("discovery produces and restores a persisted plan", async ({ page }) => {
   await expect(page.locator(".source-list")).toContainText("not verified");
   await page.reload();
   await expect(page.getByRole("heading", { name: "A path toward Backend engineering" })).toBeVisible();
+  await page.getByText("Detailed profile (optional)").click();
   await expect(page.getByLabel("Java")).toBeVisible();
+});
+
+test("one summary starts discovery with at least six options", async ({ page }) => {
+  await start(page);
+  const profile = page.getByRole("region", { name: "Your profile" });
+  await expect(profile.locator("input:visible, textarea:visible")).toHaveCount(1);
+  await page.getByLabel("About you").fill("I build Java services and enjoy environmental data.");
+  await page.getByRole("button", { name: "Save profile" }).click();
+  await page.reload();
+  await expect(page.getByLabel("About you")).toHaveValue("I build Java services and enjoy environmental data.");
+  await page.getByRole("button", { name: "Refresh analysis" }).click();
+  await page.getByRole("button", { name: "Explore career options" }).click();
+  await expect(page.getByRole("heading", { name: "Choose a direction" })).toBeVisible();
+  const directions = await page.locator(".candidate strong").allTextContents();
+  expect(new Set(directions.map((name) => name.trim().toLowerCase())).size).toBeGreaterThanOrEqual(6);
+  await page.getByRole("button", { name: /^Backend engineering/ }).click();
+  await page.getByRole("button", { name: /^Roadmap/ }).click();
+  await expect(page.getByRole("heading", { name: "A path toward Backend engineering" })).toBeVisible();
+  await page.getByRole("button", { name: "New session" }).click();
+  await page.getByLabel("I already know my direction").fill("Backend engineering");
+  await page.getByRole("button", { name: "Continue", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "How would you like support?" })).toBeVisible();
+  await expect(page.locator(".format-card")).toHaveCount(4);
+  await page.getByRole("button", { name: /^Material list/ }).click();
+  await expect(page.locator(".results")).toContainText("Your material list");
 });
 
 test("known target skips discovery and creates a study plan", async ({ page }) => {
@@ -48,6 +75,7 @@ test("clarification resumes after adding missing skills", async ({ page }) => {
   await start(page);
   await page.getByRole("button", { name: "Explore career options" }).click();
   await expect(page.getByText("A little more information", { exact: true })).toBeVisible();
+  await page.getByText("Detailed profile (optional)").click();
   await page.getByLabel("Add skills").fill("SQL");
   await page.getByLabel("Add interests").fill("environmental data");
   await page.getByRole("button", { name: "Save profile" }).click();
@@ -60,10 +88,13 @@ test("conflict preserves a draft and requires review", async ({ page, request })
   const user = (await page.locator(".session-bar code").first().innerText()).trim();
   const url = `http://127.0.0.1:18373/users/${user}/profile`;
   const profile = await (await request.get(url)).json();
+  await page.getByLabel("About you").fill("My summary draft");
+  await page.getByText("Detailed profile (optional)").click();
   await page.getByLabel("Work experience").fill("My unsaved draft");
   const update = await request.put(url, {
     data: {
       expectedVersion: profile.profileVersion,
+      careerSummary: "Saved elsewhere",
       workExperience: { industry: "Manufacturing", roles: ["Analyst"], description: "Updated elsewhere" },
     },
   });
@@ -71,10 +102,19 @@ test("conflict preserves a draft and requires review", async ({ page, request })
   await page.getByRole("button", { name: "Save profile" }).click();
   await expect(page.getByText("Review the latest saved profile before saving your draft.")).toBeVisible();
   await expect(page.getByText(/Updated elsewhere/)).toBeVisible();
+  await expect(page.getByText("Saved summary: Saved elsewhere.")).toBeVisible();
+  await expect(page.getByLabel("About you")).toHaveValue("My summary draft");
   await expect(page.getByLabel("Work experience")).toHaveValue("My unsaved draft");
   await expect(page.getByRole("button", { name: "Save profile" })).toBeDisabled();
   await page.getByRole("button", { name: "I reviewed the latest profile; keep my draft" }).click();
   await expect(page.getByRole("button", { name: "Save profile" })).toBeEnabled();
+  await page.getByRole("button", { name: "Save profile" }).click();
+  await page.reload();
+  await expect(page.getByLabel("About you")).toHaveValue("My summary draft");
+  await page.getByLabel("About you").fill("");
+  await page.getByRole("button", { name: "Save profile" }).click();
+  await page.reload();
+  await expect(page.getByLabel("About you")).toHaveValue("");
 });
 
 test("profile inputs cannot change while their save is in flight", async ({ page }) => {
@@ -90,6 +130,7 @@ test("profile inputs cannot change while their save is in flight", async ({ page
     }
     await route.continue();
   });
+  await page.getByText("Detailed profile (optional)").click();
   await page.getByLabel("Add skills").fill("Java");
   await page.getByRole("button", { name: "Save profile" }).click();
   await seen;
